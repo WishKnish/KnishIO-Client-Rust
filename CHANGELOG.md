@@ -18,7 +18,7 @@ detail, the entry says so instead of guessing.
 
 ### Added
 
-- ML-DSA-87 (FIPS 204) on `libcrux-ml-dsa` 0.0.11, as a library-level primitive (not a ledger
+- ML-DSA-87 (FIPS 204) on `libcrux-ml-dsa` 0.0.12, as a library-level primitive (not a ledger
   signature scheme): module `knishio_client::mldsa` with `public_key_from_seed`, `sign` (hedged),
   `sign_deterministic` (FIPS 204 deterministic variant, `rnd` = 32 zero bytes) and `verify`, all
   pure ML-DSA-87 taking a context string of up to `CONTEXT_MAX_BYTES` = 255 bytes (`&[]` for none;
@@ -28,9 +28,13 @@ detail, the entry says so instead of guessing.
   nothing is stored on the wallet. Checked against the shared `mldsa-vectors.json` 1.1.0,
   including context cases and NIST ACVP keyGen/sigVer samples (`tests/mldsa_vectors.rs`).
   Command-line helper for the cross-SDK matrix: `examples/mldsa_cli.rs`. New direct dependency
-  `libcrux-ml-dsa` 0.0.11 (default features off, `std` + `mldsa87`), which shares
-  `libcrux-sha3` / `libcrux-secrets` / `libcrux-intrinsics` with `libcrux-ml-kem` 0.0.11 and adds
+  `libcrux-ml-dsa` 0.0.12 (default features off, `std` + `mldsa87`), which shares
+  `libcrux-sha3` / `libcrux-secrets` / `libcrux-intrinsics` with `libcrux-ml-kem` 0.0.12 and adds
   only `libcrux-macros` 0.0.4 to the lock.
+
+### Changed
+
+- Dependency updates: libcrux-ml-kem 0.0.12 (with libcrux-sha3 0.0.12, libcrux-secrets 0.0.8, libcrux-intrinsics 0.0.10; ML-KEM and ML-DSA output unchanged: identical keys, ciphertexts, shared secrets and signatures to 0.0.11 for ML-KEM-768, ML-KEM-1024 and ML-DSA-87). `Cargo.lock` only: anyhow 1.0.105, rand 0.10.4, uuid 1.29.3, zeroize 1.9.2.
 
 ## [2.3.2] — 2026-11-17
 
