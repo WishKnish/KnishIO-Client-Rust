@@ -74,13 +74,13 @@ indexmap = { version = "2", features = ["serde"] }
 # Cryptography
 shake = "0.1"                    # For SHAKE256 (sha3 0.12 moved Shake* here)
 sha2 = "0.11"                    # For PBKDF2
-libcrux-ml-kem = "0.0.11"        # Pinned: formally verified ML-KEM (FIPS 203); 0.0.11 (with libcrux-sha3 0.0.11 / libcrux-secrets 0.0.7) keeps RUSTSEC-2026-0207/-0208/-0212 cleared
+libcrux-ml-kem = "0.0.11"        # Pinned: formally verified ML-KEM (FIPS 203); 0.0.11 (with libcrux-sha3 0.0.12 / libcrux-secrets 0.0.7) keeps RUSTSEC-2026-0207/-0208/-0212 cleared
 hex = "0.4"
 base64 = "0.23"
 pbkdf2 = "0.13"                  # Key derivation
 aes-gcm = "0.11"                  # AES-GCM encryption for ML-KEM
 zeroize = { version = "1.9", features = ["derive", "alloc"] } # Memory zeroization
-libcrux-ml-dsa = { version = "0.0.11", default-features = false, features = ["std", "mldsa87"] }  # Pinned with libcrux-ml-kem 0.0.11: same libcrux-sha3 0.0.11 / libcrux-secrets 0.0.7 / libcrux-intrinsics 0.0.9
+libcrux-ml-dsa = { version = "0.0.11", default-features = false, features = ["std", "mldsa87"] }  # Pinned with libcrux-ml-kem 0.0.11: same libcrux-sha3 0.0.12 / libcrux-secrets 0.0.7 / libcrux-intrinsics 0.0.9
 # SIMD optimizations for crypto (2025 high performance)
 tiny-keccak = { version = "2.0", features = ["shake", "keccak"] } # Compact Keccak with SHAKE256 support
 aes = "0.9"                      # AES hardware acceleration (for CTR_DRBG)
