@@ -7,7 +7,7 @@
 //!
 //! # Features
 //!
-//! - **Post-Quantum Cryptography**: ML-KEM key encapsulation and WOTS+ one-time signatures
+//! - **Post-Quantum Cryptography**: ML-KEM key encapsulation, ML-DSA-87 signatures (library primitive) and WOTS+ one-time signatures
 //! - **SHAKE256 Hashing**: Quantum-resistant cryptographic hashing
 //! - **Molecular Transactions**: Atomic operations grouped into molecules
 //! - **GraphQL Integration**: Seamless communication with KnishIO nodes
@@ -60,6 +60,7 @@ pub mod atom;
 pub mod crypto;
 pub mod error;
 pub mod kcore;
+pub mod mldsa;
 pub mod molecule;
 pub mod types;
 pub mod wallet;

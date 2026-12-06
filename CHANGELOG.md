@@ -16,6 +16,22 @@ detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Added
+
+- ML-DSA-87 (FIPS 204) on `libcrux-ml-dsa` 0.0.11, as a library-level primitive (not a ledger
+  signature scheme): module `knishio_client::mldsa` with `public_key_from_seed`, `sign` (hedged),
+  `sign_deterministic` (FIPS 204 deterministic variant, `rnd` = 32 zero bytes) and `verify`, all
+  pure ML-DSA-87 taking a context string of up to `CONTEXT_MAX_BYTES` = 255 bytes (`&[]` for none;
+  longer: `KnishIOError::InvalidKey` when signing, `false` when verifying); the private key is the
+  32-byte seed. `Wallet::mldsa_public_key` / `Wallet::sign_mldsa` (experimental, hedged, empty
+  context) derive the seed as `generate_secret("KnishIO-ML-DSA-87|" + key, 64)` on every call;
+  nothing is stored on the wallet. Checked against the shared `mldsa-vectors.json` 1.1.0,
+  including context cases and NIST ACVP keyGen/sigVer samples (`tests/mldsa_vectors.rs`).
+  Command-line helper for the cross-SDK matrix: `examples/mldsa_cli.rs`. New direct dependency
+  `libcrux-ml-dsa` 0.0.11 (default features off, `std` + `mldsa87`), which shares
+  `libcrux-sha3` / `libcrux-secrets` / `libcrux-intrinsics` with `libcrux-ml-kem` 0.0.11 and adds
+  only `libcrux-macros` 0.0.4 to the lock.
+
 ## [2.3.2] — 2026-11-17
 
 ### Upgrade notes

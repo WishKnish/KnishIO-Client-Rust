@@ -11,6 +11,11 @@ use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+/// Domain tag prepended to the wallet key before deriving the ML-DSA-87 seed. SHAKE256 output is
+/// prefix-extendable, so without it the ML-DSA seed would equal the first 32 bytes of the ML-KEM
+/// seed (docs/ML_DSA_SPECIFICATION.md §3).
+const ML_DSA_SEED_DOMAIN_TAG: &str = "KnishIO-ML-DSA-87|";
+
 /// ML-KEM parameter set for post-quantum key encapsulation
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MlKemParameterSet {
@@ -902,6 +907,36 @@ impl Wallet {
             base64::engine::general_purpose::STANDARD.encode(&pk_bytes),
             sk_bytes,
         ))
+    }
+
+    /// Derive the 32-byte ML-DSA-87 seed: `generateSecret("KnishIO-ML-DSA-87|" + key, 64)`.
+    /// Nothing is cached; the seed and the tagged input are wiped when dropped.
+    fn derive_mldsa_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        use crate::crypto::generate_secret_with_params;
+        let key = self.key.as_ref().ok_or(KnishIOError::DecryptionKey)?;
+        let tagged = zeroize::Zeroizing::new(format!("{ML_DSA_SEED_DOMAIN_TAG}{key}"));
+        let seed_hex = zeroize::Zeroizing::new(generate_secret_with_params(Some(&tagged), 64));
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(seed_hex.as_bytes(), &mut seed[..])
+            .map_err(|_| KnishIOError::DecryptionKey)?;
+        Ok(seed)
+    }
+
+    /// ML-DSA-87 (FIPS 204) public key derived from this wallet's key, base64-encoded.
+    ///
+    /// Returns `KnishIOError::DecryptionKey` when the wallet has no key.
+    pub fn mldsa_public_key(&self) -> Result<String> {
+        let seed = self.derive_mldsa_seed()?;
+        let public_key = crate::mldsa::public_key_from_seed(&seed)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(public_key))
+    }
+
+    /// Sign `message` with this wallet's ML-DSA-87 key (pure, empty context, hedged).
+    ///
+    /// Returns `KnishIOError::DecryptionKey` when the wallet has no key.
+    pub fn sign_mldsa(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let seed = self.derive_mldsa_seed()?;
+        crate::mldsa::sign(&seed, message, &[])
     }
 
     /// Initialize ML-KEM quantum encryption keys
