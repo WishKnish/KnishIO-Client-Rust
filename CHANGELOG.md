@@ -16,6 +16,8 @@ detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+## [2.4.0] — 2026-12-07
+
 ### Added
 
 - ML-DSA-87 (FIPS 204) on `libcrux-ml-dsa` 0.0.12, as a library-level primitive (not a ledger
@@ -863,7 +865,8 @@ Published to crates.io; no corresponding git tag exists in this repository.
 commit messages do not support accurate reconstruction. See the git history and
 the [crates.io version list](https://crates.io/crates/knishio-client/versions).
 
-[Unreleased]: https://github.com/WishKnish/KnishIO-Client-Rust/compare/2.3.2...HEAD
+[Unreleased]: https://github.com/WishKnish/KnishIO-Client-Rust/compare/2.4.0...HEAD
+[2.4.0]: https://github.com/WishKnish/KnishIO-Client-Rust/releases/tag/2.4.0
 [2.3.2]: https://github.com/WishKnish/KnishIO-Client-Rust/releases/tag/2.3.2
 [2.3.1]: https://github.com/WishKnish/KnishIO-Client-Rust/releases/tag/2.3.1
 [2.3.0]: https://github.com/WishKnish/KnishIO-Client-Rust/releases/tag/2.3.0

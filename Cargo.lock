@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "knishio-client"
-version = "2.3.2"
+version = "2.4.0"
 dependencies = [
  "aes",
  "aes-gcm",
