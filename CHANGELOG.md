@@ -38,6 +38,13 @@ detail, the entry says so instead of guessing.
 
 - Dependency updates: libcrux-ml-kem 0.0.12 (with libcrux-sha3 0.0.12, libcrux-secrets 0.0.8, libcrux-intrinsics 0.0.10; ML-KEM and ML-DSA output unchanged: identical keys, ciphertexts, shared secrets and signatures to 0.0.11 for ML-KEM-768, ML-KEM-1024 and ML-DSA-87). `Cargo.lock` only: anyhow 1.0.105, rand 0.10.4, uuid 1.29.3, zeroize 1.9.2.
 
+### Security
+
+- `Cargo.lock` only: serde_json 1.0.154 → 1.0.157 for RUSTSEC-2026-0649 (RawValue deserialized from a
+  map skipped JSON validation) and RUSTSEC-2026-0650 (stack overflow parsing a `Value` from untrusted
+  input). The crate's `serde_json = "1.0"` requirement is unchanged, so dependents resolve their own
+  version; update to 1.0.157 or later in your own lockfile.
+
 ## [2.3.2] — 2026-11-17
 
 ### Upgrade notes
