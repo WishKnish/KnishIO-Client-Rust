@@ -63,9 +63,7 @@ pub(crate) fn chains_hex(chunks_hex: &str, counts: &[usize]) -> Option<String> {
         *slot = i32::try_from(count).ok()?;
     }
     let mut chunks = chunks_hex.as_bytes().to_vec();
-    if !knishio_kcore::chains_hex(&mut chunks, &kcore_counts[..n]) {
-        return None;
-    }
+    knishio_kcore::advanced::chains_hex(&mut chunks, &kcore_counts[..n]).ok()?;
     String::from_utf8(chunks).ok()
 }
 
@@ -101,7 +99,7 @@ pub(crate) fn wots_address(key_hex: &str) -> Option<String> {
     if !available() || key_hex.len() != KEY_HEX || !is_lower_hex(key_hex.as_bytes()) {
         return None;
     }
-    let address = knishio_kcore::wots_address(key_hex.as_bytes())?;
+    let address = knishio_kcore::advanced::wots_address(key_hex.as_bytes()).ok()?;
     String::from_utf8(address.to_vec()).ok()
 }
 
@@ -119,7 +117,7 @@ pub(crate) fn wots_address_v2(key_hex: &str) -> Option<String> {
     if !available() || key_hex.len() != KEY_HEX_V2 || !is_lower_hex(key_hex.as_bytes()) {
         return None;
     }
-    let address = knishio_kcore::wots_address_v2(key_hex.as_bytes())?;
+    let address = knishio_kcore::advanced::wots_address_v2(key_hex.as_bytes()).ok()?;
     String::from_utf8(address.to_vec()).ok()
 }
 

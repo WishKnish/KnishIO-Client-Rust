@@ -1,14 +1,20 @@
 [package]
 name = "knishio-kcore"
-version = "0.2.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
 authors = ["Eugene Teplitsky <eugene@wishknish.com>"]
-description = "Static FFI binding of KnishIO-Crypto-Core 0.2.0 (WOTS+ chains and address) for the Knish.IO Rust SDK."
+description = "Static FFI binding of Knish.IO Crypto Core (SHAKE-256, ML-KEM-768/1024, ML-DSA-87, AES-256-GCM, WOTS+)"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/WishKnish/KnishIO-Client-Rust"
+readme = "README.md"
+keywords = ["ml-kem", "ml-dsa", "post-quantum", "aes-gcm", "knishio"]
+categories = ["cryptography", "api-bindings"]
 links = "kcore"
 build = "build.rs"
+
+[dependencies]
+zeroize = "1.9"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -116,7 +116,7 @@ num-traits = "0.2"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"], optional = true }
 tss-esapi = { version = "7", optional = true }
 # KnishIO-Crypto-Core static binding (feature `kcore`); its build needs KNISHIO_KCORE_DIR.
-knishio-kcore = { path = "kcore", version = "0.2.0", optional = true }
+knishio-kcore = { path = "kcore", version = "0.5.0", optional = true }
 # Batch verification across the rayon pool (feature `parallel`).
 rayon = { version = "1.11", optional = true }
 
@@ -142,8 +142,8 @@ tpm = ["dep:tss-esapi"]
 secure-enclave = ["dep:security-framework", "dep:security-framework-sys", "dep:core-foundation"]
 simd-optimized = ["sha3-asm"]    # Enable SIMD optimizations
 benchmark-mode = []              # Enable benchmarking-specific optimizations
-# WOTS+ chains and address through KnishIO-Crypto-Core (static libkcore.a). Build with
-# KNISHIO_KCORE_DIR=<extracted kcore 0.2.1 package root>. ML-KEM stays on libcrux.
+# WOTS+ chains and address through Knish.IO Crypto Core (static libkcore.a). Build with
+# KNISHIO_KCORE_DIR=<extracted kcore 0.5.0 package root>. ML-KEM stays on libcrux.
 kcore = ["dep:knishio-kcore"]
 # Batch verification across the rayon pool (CheckMolecule::verify_from_server_data_batch).
 parallel = ["dep:rayon"]

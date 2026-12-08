@@ -16,6 +16,16 @@ detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Changed
+
+- The `kcore` feature now requires Knish.IO Crypto Core 0.5.0 (was 0.2.1): `knishio-kcore` 0.5.0
+  binds the full kcore 0.5.0 API (sealed messages, ML-DSA-87, AES-256-GCM, random bytes) and
+  moves the WOTS+ entry points the SDK uses into `knishio_kcore::advanced`, where they return
+  `Result`. The SDK still uses kcore only for WOTS+ chains and addresses; outputs are unchanged.
+  `Cargo.lock`: `knishio-kcore` 0.2.0 → 0.5.0, which adds `zeroize` (already in the lock at 1.9.2)
+  to its dependencies. Build with `KNISHIO_KCORE_DIR` pointing at an extracted 0.5.0 package; a
+  0.2.x package now stops the build with the version message.
+
 ## [2.4.0] — 2026-12-07
 
 ### Added

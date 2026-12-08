@@ -84,8 +84,9 @@ jobs:
       - name: cargo test (parallel)
         run: cargo test --features parallel
 
-  # The kcore feature links the static KnishIO-Crypto-Core archive from the pinned 0.2.1 release
-  # package; the vector suites then run through kcore's WOTS+ chains and address.
+  # The kcore feature links the static Knish.IO Crypto Core archive from the pinned 0.5.0 release
+  # package; the vector suites then run through kcore's WOTS+ chains and address, and the
+  # knishio-kcore crate's own suite (kcore/) runs against the same package.
   test-kcore:
     name: test (feature kcore)
     runs-on: ubuntu-latest
@@ -99,19 +100,27 @@ jobs:
         with:
           components: clippy
 
-      - name: Fetch kcore 0.2.1 (linux-x64-gnu, sha256-pinned)
+      # KCORE_SHA256 stays empty until Knish.IO Crypto Core 0.5.0 is published: fill it with the
+      # release asset's SHA-256. Until then this job fails at the check below, by design.
+      - name: Fetch kcore 0.5.0 (linux-x64-gnu, sha256-pinned)
+        env:
+          KCORE_SHA256: ""
         run: |
           set -euo pipefail
-          PKG=knishio-crypto-core-0.2.1-linux-x64-gnu.tar.gz
+          test -n "$KCORE_SHA256" || { echo "KCORE_SHA256 is not pinned yet (kcore 0.5.0 unpublished)"; exit 1; }
+          PKG=knishio-crypto-core-0.5.0-linux-x64-gnu.tar.gz
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$PKG" \
-            "https://github.com/WishKnish/KnishIO-Crypto-Core/releases/download/0.2.1/$PKG"
-          echo "0cab0482b62db7d1d755472daefbed7399d305d3f04056ac1abb62964d4c435e  $RUNNER_TEMP/$PKG" | sha256sum -c -
+            "https://github.com/WishKnish/KnishIO-Crypto-Core/releases/download/0.5.0/$PKG"
+          echo "$KCORE_SHA256  $RUNNER_TEMP/$PKG" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/kcore"
           tar -xzf "$RUNNER_TEMP/$PKG" -C "$RUNNER_TEMP/kcore" --strip-components=1
           test -f "$RUNNER_TEMP/kcore/lib/libkcore.a"
 
       - name: cargo test (kcore + parallel)
         run: KNISHIO_KCORE_DIR="$RUNNER_TEMP/kcore" cargo test --features kcore,parallel --locked
+
+      - name: cargo test (knishio-kcore crate)
+        run: KNISHIO_KCORE_DIR="$RUNNER_TEMP/kcore" cargo test --manifest-path kcore/Cargo.toml --locked
 
       - name: cargo clippy (kcore + parallel)
         run: KNISHIO_KCORE_DIR="$RUNNER_TEMP/kcore" cargo clippy --features kcore,parallel --all-targets --locked
