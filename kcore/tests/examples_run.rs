@@ -20,8 +20,10 @@ fn quickstart_prints_ok() {
 #[test]
 fn readme_quickstart_block_is_the_example_file() {
     let dir = env!("CARGO_MANIFEST_DIR");
-    let readme = std::fs::read_to_string(format!("{dir}/README.md")).unwrap();
-    let example = std::fs::read_to_string(format!("{dir}/examples/quickstart.rs")).unwrap();
+    // Compare text, not line endings: Git for Windows checks both files out with CRLF.
+    let read = |path: String| std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let readme = read(format!("{dir}/README.md"));
+    let example = read(format!("{dir}/examples/quickstart.rs"));
     let marker = "<!-- example: kcore/examples/quickstart.rs -->\n```rust\n";
     let start = readme.find(marker).expect("README quick-start marker") + marker.len();
     let end = start

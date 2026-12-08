@@ -148,8 +148,9 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/vendor-kcore.py verify
 
+      # --no-fail-fast: run every test binary, so one CI round reports every failure on an OS.
       - name: cargo test (knishio-kcore crate, vendored source)
-        run: cargo test --manifest-path kcore/Cargo.toml --locked
+        run: cargo test --manifest-path kcore/Cargo.toml --locked --no-fail-fast
 
       - name: cargo test (kcore + parallel, vendored source)
         if: matrix.os == 'ubuntu-latest'
