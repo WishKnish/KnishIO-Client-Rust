@@ -100,14 +100,13 @@ jobs:
         with:
           components: clippy
 
-      # KCORE_SHA256 stays empty until Knish.IO Crypto Core 0.5.0 is published: fill it with the
-      # release asset's SHA-256. Until then this job fails at the check below, by design.
+      # The SHA-256 of the published kcore 0.5.0 linux-x64-gnu release asset (equal to the digest
+      # GitHub records for it).
       - name: Fetch kcore 0.5.0 (linux-x64-gnu, sha256-pinned)
         env:
-          KCORE_SHA256: ""
+          KCORE_SHA256: "9559a477a2a92bf5457c287243086c25b91d135ce0dc631b93a3bf5aafc7a153"
         run: |
           set -euo pipefail
-          test -n "$KCORE_SHA256" || { echo "KCORE_SHA256 is not pinned yet (kcore 0.5.0 unpublished)"; exit 1; }
           PKG=knishio-crypto-core-0.5.0-linux-x64-gnu.tar.gz
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$PKG" \
             "https://github.com/WishKnish/KnishIO-Crypto-Core/releases/download/0.5.0/$PKG"

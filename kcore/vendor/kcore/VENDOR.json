@@ -290,10 +290,10 @@
     "src/mlkem_multilevel.c": "24e5206b6b31a0b1b251edc37d7f509bc0479e9ba6d309f822b268497957618c",
     "src/mlkem_multilevel_asm.S": "9fe6e98bc2968a9d13bdaa730c4d63efc015d1cd8d93e668c05b2986d52e1abb"
   },
-  "kcoreCommit": "d43cfd32c21b5c81f075cd9eac635dfe1b9e82e6",
-  "kcoreTag": null,
+  "kcoreCommit": "9d0be623a52312e2dfe58a50b9e43d6db03cccc7",
+  "kcoreTag": "0.5.0",
   "kcoreVersion": "0.5.0",
-  "pinned": false,
+  "pinned": true,
   "submodules": {
     "external/mldsa-native": "c9999d77599a9f0f0281ad745ad59a83f177b22c",
     "external/mlkem-native": "0ba906cb14b1c241476134d7403a811b382ca498"
