@@ -18,16 +18,26 @@ documented in this file. The crate's version equals the kcore version it links.
 - Tests against the shared `crypto-core-vectors.json` known answers, round-trip, tamper, argument,
   randomness and introspection suites; `examples/quickstart.rs` and `examples/kcore_cli.rs` (the
   Rust lane of the cross-binding matrix).
-- The crate ships `LICENSE`, `NOTICE`, `LICENSE-mlkem-native`, `LICENSE-mldsa-native` and
-  `LICENSE-openssl.txt` from the kcore 0.5.0 package.
+- Built from source by default: without `KNISHIO_KCORE_DIR` the build compiles the kcore 0.5.0
+  source vendored in `vendor/kcore` with the `cc` crate (new build dependency, 1.5), so
+  `cargo add knishio-kcore` needs only a C compiler. It compiles what kcore's own build compiles
+  (recipe in `vendor/kcore/BUILD`, read from kcore's CMakeLists.txt by
+  `scripts/vendor-kcore.py`), with BearSSL's constant-time AES-256-GCM, the assembly backends of
+  mlkem-native and mldsa-native on x86_64 and aarch64 (portable C with MSVC, on other
+  architectures, or with `KNISHIO_KCORE_PORTABLE` set), and kcore's internal globals renamed to
+  `kcore_*`. `vendor/kcore/VENDOR.json` records the kcore commit and the SHA-256 of every
+  vendored file.
+- `tests/symbols.rs`: the linked archive defines no global outside kcore's namespaces.
+- The crate ships `LICENSE`, `NOTICE`, `LICENSE-mlkem-native`, `LICENSE-mldsa-native`,
+  `LICENSE-openssl.txt` and `LICENSE-bearssl`.
 
 ### Changed
 
-- Requires a kcore 0.5.x package (`KNISHIO_KCORE_DIR`); a 0.2.x package now stops the build with
-  the version message. The 0.5.0 static archive carries OpenSSL libcrypto, so Linux glibc builds
-  also link `pthread`.
-- Windows: `x86_64-pc-windows-gnu` links `lib/libkcore_static.a` with `advapi32` and `user32`;
-  MSVC targets stop the build with a message.
+- `KNISHIO_KCORE_DIR` now selects a kcore 0.5.x release package to link instead of the source
+  build; a 0.2.x package stops the build with the version message. The 0.5.0 static archive
+  carries OpenSSL libcrypto, so Linux glibc builds also link `pthread`.
+- Windows: the source build targets GNU (tested with MinGW under wine) and MSVC (CI); the release package links only on
+  `x86_64-pc-windows-gnu` (`lib/libkcore_static.a` with `advapi32` and `user32`).
 - Breaking: `chains_hex`, `wots_address`, `wots_address_v2` and their constants moved into
   `advanced` and return `Result` (`Error::BadArgument` for a wrong length or chain count instead of
   a panic or `None`; `Error::Rejected` when kcore refuses the input).

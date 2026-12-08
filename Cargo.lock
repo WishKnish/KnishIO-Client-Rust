@@ -1194,6 +1194,7 @@ dependencies = [
 name = "knishio-kcore"
 version = "0.5.0"
 dependencies = [
+ "cc",
  "zeroize",
 ]
 

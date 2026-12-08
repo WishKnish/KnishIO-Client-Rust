@@ -1,5 +1,5 @@
 //! Knish.IO Crypto Core quick start in Rust: seal and open a message with ML-KEM-1024, then sign
-//! and verify it with ML-DSA-87. Run: KNISHIO_KCORE_DIR=<pkg> cargo run --example quickstart
+//! and verify it with ML-DSA-87. Run: cargo run --example quickstart
 use knishio_kcore::{mldsa87, mlkem1024, Error};
 
 fn main() -> Result<(), Error> {

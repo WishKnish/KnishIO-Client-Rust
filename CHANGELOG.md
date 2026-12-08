@@ -23,8 +23,10 @@ detail, the entry says so instead of guessing.
   moves the WOTS+ entry points the SDK uses into `knishio_kcore::advanced`, where they return
   `Result`. The SDK still uses kcore only for WOTS+ chains and addresses; outputs are unchanged.
   `Cargo.lock`: `knishio-kcore` 0.2.0 → 0.5.0, which adds `zeroize` (already in the lock at 1.9.2)
-  to its dependencies. Build with `KNISHIO_KCORE_DIR` pointing at an extracted 0.5.0 package; a
-  0.2.x package now stops the build with the version message.
+  and the build dependency `cc` (already in the lock at 1.5.1). The feature no longer needs
+  `KNISHIO_KCORE_DIR`: without it, `knishio-kcore` compiles the kcore 0.5.0 source it vendors. With
+  it, the build links that 0.5.0 package as before; a 0.2.x package stops the build with the
+  version message.
 
 ## [2.4.0] — 2026-12-07
 

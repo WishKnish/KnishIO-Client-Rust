@@ -35,14 +35,14 @@ use knishio_client::types::{MetaItem, Isotope};
 
 ## kcore feature
 
-The optional `kcore` feature runs the WOTS+ chains (signing, verification, OTS fragments) and the WOTS+ address through KnishIO-Crypto-Core, linked statically from its release package. Outputs are identical with and without it; ML-KEM stays on libcrux.
+The optional `kcore` feature runs the WOTS+ chains (signing, verification, OTS fragments) and the WOTS+ address through KnishIO-Crypto-Core, linked statically. Outputs are identical with and without it; ML-KEM stays on libcrux.
 
 ```toml
 [dependencies]
 knishio-client = { version = "2.0", features = ["kcore"] }
 ```
 
-The build needs `KNISHIO_KCORE_DIR` pointing at an extracted Knish.IO Crypto Core 0.5.0 package (the directory holding `include/kcore.h` and `lib/libkcore.a`, from the [0.5.0 release](https://github.com/WishKnish/KnishIO-Crypto-Core/releases/tag/0.5.0)); without it, or with another kcore version, the build stops rather than silently falling back. Supported targets are those whose package ships `lib/libkcore.a`: Linux x86_64 and aarch64 (gnu and musl) and macOS (universal). wasm32 and Windows are not supported. `knishio_client::kcore::available()` reports whether kcore is linked. The binding crate `knishio-kcore` also exposes kcore's ML-KEM sealed messages, ML-DSA-87 and AES-256-GCM directly; see `kcore/README.md`.
+By default the binding crate `knishio-kcore` compiles the Knish.IO Crypto Core 0.5.0 source it vendors, so the feature needs only a C compiler. To link the official release package instead, set `KNISHIO_KCORE_DIR` to an extracted Knish.IO Crypto Core 0.5.0 package (the directory holding `include/kcore.h` and `lib/libkcore.a`, from the [0.5.0 release](https://github.com/WishKnish/KnishIO-Crypto-Core/releases/tag/0.5.0)); a missing archive or another kcore version then stops the build rather than falling back to the source. wasm32 is not supported. `knishio_client::kcore::available()` reports whether kcore is linked. The binding crate also exposes kcore's ML-KEM sealed messages, ML-DSA-87 and AES-256-GCM directly; see `kcore/README.md` for the targets and the differences between the two builds.
 
 ### Thread safety
 

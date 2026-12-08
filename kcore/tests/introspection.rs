@@ -28,3 +28,15 @@ fn module_info_names_the_implementations() {
     assert!(info.contains("mlkem-native"), "{info}");
     assert!(info.len() < 256, "{info}");
 }
+
+/// Built from the vendored source (KNISHIO_KCORE_DIR unset), kcore uses BearSSL for AES-256-GCM;
+/// a release package uses OpenSSL libcrypto. Proves which of the two this test binary linked.
+#[test]
+fn module_info_names_the_aes_implementation_of_this_build() {
+    let info = module_info().unwrap();
+    if cfg!(knishio_kcore_source) {
+        assert!(info.contains("AES-256-GCM BearSSL"), "{info}");
+    } else {
+        assert!(info.contains("AES-256-GCM OpenSSL"), "{info}");
+    }
+}

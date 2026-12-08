@@ -1,17 +1,34 @@
 # knishio-kcore
 
 Rust binding of [Knish.IO Crypto Core](https://github.com/WishKnish/KnishIO-Crypto-Core) (kcore)
-0.5.0, linked statically from a prebuilt kcore release package. kcore implements FIPS 203
-(ML-KEM-768 and ML-KEM-1024) and FIPS 204 (ML-DSA-87), plus SHAKE-256, AES-256-GCM and the WOTS+
-functions of the Knish.IO ledger. This crate only marshals arguments: sealed messages are built and
-parsed in C, and every random value (keys, IVs, encapsulation coins, hedged-signing randomness)
-comes from inside kcore. There is no fallback implementation.
+0.5.0, linked statically. kcore implements FIPS 203 (ML-KEM-768 and ML-KEM-1024) and FIPS 204
+(ML-DSA-87), plus SHAKE-256, AES-256-GCM and the WOTS+ functions of the Knish.IO ledger. This crate
+only marshals arguments: sealed messages are built and parsed in C, and every random value (keys,
+IVs, encapsulation coins, hedged-signing randomness) comes from inside kcore. There is no fallback
+implementation.
 
 ## Build
 
-The build links `lib/libkcore.a` from an extracted kcore 0.5.x package named by
-`KNISHIO_KCORE_DIR` (the directory holding `include/kcore.h`). Without it, or with another kcore
-version, the build stops with a message instead of producing a binary.
+```sh
+cargo add knishio-kcore
+```
+
+By default the build compiles the kcore 0.5.0 source vendored in this crate (`vendor/kcore`; its
+`VENDOR.json` names the kcore commit and the SHA-256 of every file) with the `cc` crate, so it needs
+only a C compiler (tested: Clang on macOS, GCC on Linux glibc and musl, MinGW GCC on Windows; Windows MSVC is built by the crate's CI). It compiles
+the same sources with the same settings as kcore's own build, with these differences from a kcore
+release package:
+
+- AES-256-GCM is BearSSL's constant-time `aes_ct` and `ghash_ctmul32` code (as in kcore's
+  WebAssembly build), not OpenSSL libcrypto. Messages interoperate in both directions; it is
+  slower, because it does not use the CPU's AES instructions.
+- ML-KEM and ML-DSA use mlkem-native's and mldsa-native's assembly on x86_64 (AVX2, chosen at run
+  time) and aarch64, and their portable C with MSVC and on other architectures. Set
+  `KNISHIO_KCORE_PORTABLE=1` to build the portable C everywhere.
+- kcore's internal global symbols are renamed to `kcore_*`, so they cannot collide with other code
+  in the same program.
+
+To link an official release package instead, extract it and set `KNISHIO_KCORE_DIR`:
 
 ```sh
 tar -xzf knishio-crypto-core-0.5.0-linux-x64-gnu.tar.gz
@@ -19,18 +36,20 @@ export KNISHIO_KCORE_DIR=$PWD/knishio-crypto-core-0.5.0-linux-x64-gnu
 cargo build
 ```
 
-Targets: the packages for Linux x86_64 and aarch64 (glibc and musl), macOS (universal) and Windows
-x86_64 with the GNU toolchain (`x86_64-pc-windows-gnu`, linking `lib/libkcore_static.a`). The
-static archive contains OpenSSL libcrypto for AES-256-GCM, so the build also links `pthread` on
-Linux glibc and `advapi32` and `user32` on Windows. Windows MSVC targets and wasm32 are not
-supported.
+The build then links `lib/libkcore.a` (`lib/libkcore_static.a` on `x86_64-pc-windows-gnu`, the
+only Windows target the package links with). That archive contains OpenSSL libcrypto, so the
+build also links `pthread` on Linux glibc and `advapi32` and `user32` on Windows. A missing archive
+or a kcore version other than 0.5.x stops the build; it never falls back to the source.
+
+`module_info()` names the AES-256-GCM implementation linked. wasm32 is not supported; use the
+WebAssembly build of `@wishknish/knishio-kcore`.
 
 ## Quick start
 
 <!-- example: kcore/examples/quickstart.rs -->
 ```rust
 //! Knish.IO Crypto Core quick start in Rust: seal and open a message with ML-KEM-1024, then sign
-//! and verify it with ML-DSA-87. Run: KNISHIO_KCORE_DIR=<pkg> cargo run --example quickstart
+//! and verify it with ML-DSA-87. Run: cargo run --example quickstart
 use knishio_kcore::{mldsa87, mlkem1024, Error};
 
 fn main() -> Result<(), Error> {
@@ -58,7 +77,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Run it with `KNISHIO_KCORE_DIR=<package> cargo run --example quickstart`; it prints `ok`.
+Run it with `cargo run --example quickstart`; it prints `ok`.
 
 ## API
 
@@ -112,7 +131,7 @@ else.
 
 ## Licence
 
-GPL-3.0-or-later (`LICENSE`). The linked kcore library includes mlkem-native, mldsa-native and
-OpenSSL libcrypto; their licences are in `LICENSE-mlkem-native`, `LICENSE-mldsa-native` and
-`LICENSE-openssl.txt`, with the attribution notice in `NOTICE` (copied from the kcore 0.5.0
-package).
+GPL-3.0-or-later (`LICENSE`). kcore includes mlkem-native and mldsa-native (`LICENSE-mlkem-native`,
+`LICENSE-mldsa-native`, also in `vendor/kcore/external/`); the source build adds BearSSL
+(`LICENSE-bearssl`), and a linked release package adds OpenSSL libcrypto (`LICENSE-openssl.txt`).
+The attribution notice is in `NOTICE` (copied from the kcore 0.5.0 package).
