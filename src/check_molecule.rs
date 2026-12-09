@@ -974,7 +974,7 @@ impl<'a> CheckMolecule<'a> {
             .map(|s| s.to_string());
 
         match Self::try_verify_server_data(molecule_data) {
-            Ok(()) => MoleculeIntegrityResult {
+            Ok(_) => MoleculeIntegrityResult {
                 molecular_hash,
                 verified: true,
                 error: None,
@@ -984,6 +984,42 @@ impl<'a> CheckMolecule<'a> {
                 verified: false,
                 error: Some(e.to_string()),
             },
+        }
+    }
+
+    /// `verify_from_server_data`, then require the signer to be `expected_signer_address`.
+    ///
+    /// The signature binds only the one-time address in `atoms[0].walletAddress`; the
+    /// molecule's `bundle` is copied unsigned from the server, so the signer address is the
+    /// only identity this check can prove. Addresses compare as lowercase hex.
+    pub fn verify_from_server_data_expecting(
+        molecule_data: &Value,
+        expected_signer_address: &str,
+    ) -> MoleculeIntegrityResult {
+        let molecular_hash = molecule_data
+            .get("molecularHash")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let error = match Self::try_verify_server_data(molecule_data) {
+            Ok(molecule) => {
+                let signer = molecule
+                    .atoms
+                    .first()
+                    .map(|atom| atom.wallet_address.to_lowercase());
+                if signer.as_deref() == Some(expected_signer_address.to_lowercase().as_str()) {
+                    None
+                } else {
+                    Some("Signer address does not match the expected address".to_string())
+                }
+            }
+            Err(e) => Some(e.to_string()),
+        };
+
+        MoleculeIntegrityResult {
+            molecular_hash,
+            verified: error.is_none(),
+            error,
         }
     }
 
@@ -1006,31 +1042,32 @@ impl<'a> CheckMolecule<'a> {
             .collect()
     }
 
-    /// Internal helper that attempts verification and returns Result for error propagation.
+    /// Internal helper that attempts verification and returns the verified molecule.
     ///
     /// Validators before 0.8.5 do not serve atom versions, so when the hash mismatches and
     /// no served atom carries a version, the molecule is retried with each version in
     /// `UNSERVED_ATOM_VERSIONS` on every atom; the first verified result wins, otherwise
     /// the last failure is returned.
-    fn try_verify_server_data(molecule_data: &Value) -> Result<()> {
-        let first = Self::verify_molecule(&Self::from_server_data(molecule_data)?);
+    fn try_verify_server_data(molecule_data: &Value) -> Result<Molecule> {
+        let molecule = Self::from_server_data(molecule_data)?;
+        let first = Self::verify_molecule(&molecule);
         if !matches!(first, Err(KnishIOError::MolecularHashMismatch))
             || Self::has_served_atom_version(molecule_data)
         {
-            return first;
+            return first.map(|()| molecule);
         }
         let mut result = first;
         for version in crate::versions::UNSERVED_ATOM_VERSIONS {
-            let mut molecule = Self::from_server_data(molecule_data)?;
-            for atom in &mut molecule.atoms {
+            let mut retried = Self::from_server_data(molecule_data)?;
+            for atom in &mut retried.atoms {
                 atom.version = Some(version.to_string());
             }
-            result = Self::verify_molecule(&molecule);
+            result = Self::verify_molecule(&retried);
             if result.is_ok() {
-                break;
+                return Ok(retried);
             }
         }
-        result
+        result.map(|()| molecule)
     }
 
     fn verify_molecule(molecule: &Molecule) -> Result<()> {

@@ -500,6 +500,7 @@ impl ClientBuilder {
                 keep_alive_timeout: Duration::from_secs(90),
                 tcp_keepalive: Some(Duration::from_secs(60)),
                 insecure_tls: self.insecure_tls,
+                ..ClientConfig::default()
             };
 
             let retry_config = if let Some(max) = self.max_retries {

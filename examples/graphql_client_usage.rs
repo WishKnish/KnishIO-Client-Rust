@@ -31,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep_alive_timeout: Duration::from_secs(60),
         tcp_keepalive: Some(Duration::from_secs(30)),
         insecure_tls: false,
+        ..ClientConfig::default()
     };
 
     let retry_config = RetryConfig {

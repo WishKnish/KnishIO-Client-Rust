@@ -35,6 +35,68 @@ fn served_molecules_verify() -> TestResult {
     Ok(())
 }
 
+/// The served v2 molecule's signer: `atoms[0].walletAddress`, the address the signature binds.
+fn v2_signer(fixture: &Value) -> Result<String, Box<dyn Error>> {
+    Ok(fixture["v2"]["atoms"][0]["walletAddress"]
+        .as_str()
+        .ok_or("v2 atoms[0].walletAddress")?
+        .to_string())
+}
+
+#[test]
+fn expected_signer_matching_verifies() -> TestResult {
+    let fixture = fixture()?;
+    let signer = v2_signer(&fixture)?;
+    let result = CheckMolecule::verify_from_server_data_expecting(&fixture["v2"], &signer);
+    assert!(
+        result.verified,
+        "v2 with its own signer must verify, got {result:?}"
+    );
+    assert!(result.error.is_none());
+    let upper =
+        CheckMolecule::verify_from_server_data_expecting(&fixture["v2"], &signer.to_uppercase());
+    assert!(
+        upper.verified,
+        "addresses compare as lowercase hex, got {upper:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn expected_signer_mismatch_is_refused() -> TestResult {
+    let fixture = fixture()?;
+    let mut other = v2_signer(&fixture)?;
+    let last = other.pop().ok_or("empty address")?;
+    other.push(if last == '0' { '1' } else { '0' });
+    let result = CheckMolecule::verify_from_server_data_expecting(&fixture["v2"], &other);
+    assert!(
+        !result.verified,
+        "another signer must not verify, got {result:?}"
+    );
+    assert_eq!(
+        result.error.as_deref(),
+        Some("Signer address does not match the expected address")
+    );
+    assert_eq!(
+        result.molecular_hash.as_deref(),
+        fixture["v2"]["molecularHash"].as_str()
+    );
+    Ok(())
+}
+
+#[test]
+fn without_expected_signer_result_is_unchanged() -> TestResult {
+    let fixture = fixture()?;
+    let result = CheckMolecule::verify_from_server_data(&fixture["v2"]);
+    assert!(result.verified, "v2 must verify, got {result:?}");
+    assert!(result.error.is_none());
+    assert_eq!(
+        result.molecular_hash.as_deref(),
+        fixture["v2"]["molecularHash"].as_str()
+    );
+    Ok(())
+}
+
 #[test]
 fn server_created_at_normalizes_to_epoch_millis() -> TestResult {
     let fixture = fixture()?;

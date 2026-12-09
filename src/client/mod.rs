@@ -235,6 +235,25 @@ impl KnishIOClient {
         self.ots_version = ots_version;
     }
 
+    /// Pin (or with `None`, unpin) the fingerprint of the validator's ML-KEM key: 64 hex
+    /// characters, either case, the lowercase hex SHA-256 of the raw key. With a pin, a
+    /// sign-in whose advertised key is absent or does not match fails, and the key is never
+    /// stored.
+    pub fn set_validator_key_fingerprint(&mut self, fingerprint: Option<String>) -> Result<()> {
+        self.client
+            .as_mut()
+            .ok_or(KnishIOError::NoClient)?
+            .set_validator_key_fingerprint(fingerprint)
+    }
+
+    /// Allow subscriptions, which travel as plaintext WebSocket messages, while encryption is
+    /// on. Default `false`: they are refused.
+    pub fn set_allow_plaintext_subscriptions(&mut self, allow: bool) {
+        if let Some(client) = self.client.as_mut() {
+            client.set_allow_plaintext_subscriptions(allow);
+        }
+    }
+
     /// A new molecule whose signer wallets (remainder, ContinuID, buffer) are never below this
     /// client's OTS version
     fn new_molecule(&self) -> Molecule {
@@ -3436,6 +3455,9 @@ impl KnishIOClient {
                     .and_then(|p| p.as_str())
                     .map(|s| s.to_string());
 
+                // A pinned validator key is checked before anything from this sign-in is kept.
+                client.check_validator_key(pubkey.as_deref())?;
+
                 // Parse expires_at from payload
                 let expires_at = payload.get("expiresAt").and_then(|e| e.as_i64());
 
@@ -3686,6 +3708,9 @@ impl KnishIOClient {
                     .get("pubkey")
                     .and_then(|p| p.as_str())
                     .map(|s| s.to_string());
+
+                // A pinned validator key is checked before anything from this sign-in is kept.
+                client.check_validator_key(pubkey.as_deref())?;
 
                 // Create AuthToken (matches JS: AuthToken.create(response.payload(), wallet))
                 let auth_token = AuthToken::create(token_str, expires_at, encrypt, pubkey, wallet);
@@ -5646,6 +5671,44 @@ mod tests {
                 .collect();
             assert_eq!(keys, ["z", "10", "2", "a"], "round {round}");
         }
+        Ok(())
+    }
+
+    /// A pinned validator key is checked at sign-in, before anything from it is kept: the stub
+    /// advertises no ML-KEM key, so the login fails and no token reaches client or transport.
+    #[tokio::test]
+    async fn profile_login_with_a_pinned_key_refuses_a_missing_key() -> TestResult {
+        let secret = generate_secret("pinned-validator-key-login");
+        let stub = stub_validator(Value::Null, vec![true]).await?;
+        let mut client = client_for(&stub);
+        client.set_validator_key_fingerprint(Some(
+            "2580b8f4d43523776340a2895a99bcb943f42f6aa46ff7d35692ac7b2113aa8a".to_string(),
+        ))?;
+
+        let err = match client
+            .request_profile_auth_token(&secret, Some(false))
+            .await
+        {
+            Ok(token) => return Err(format!("login kept despite the pin: {token:?}").into()),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            crate::error::KnishIOError::custom(
+                "Validator sent no ML-KEM key; a fingerprint is pinned"
+            )
+            .to_string()
+        );
+        assert!(client.get_auth_token().is_none(), "no token is kept");
+        assert!(
+            client
+                .client
+                .as_ref()
+                .ok_or("transport")?
+                .get_auth_token()
+                .is_none(),
+            "no token reaches the transport"
+        );
         Ok(())
     }
 }

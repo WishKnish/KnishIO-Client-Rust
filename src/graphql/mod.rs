@@ -55,6 +55,42 @@ pub use websocket::{
 /// the string the other seven SDKs send.
 const CIPHER_HASH_QUERY: &str = "query ( $Hash: String! ) { CipherHash ( Hash: $Hash ) { hash } }";
 
+/// Refusal when the validator's ML-KEM key does not hash to the pinned fingerprint.
+const KEY_MISMATCH: &str = "Validator ML-KEM key does not match the pinned fingerprint";
+/// Refusal when a fingerprint is pinned but the validator advertised no ML-KEM key.
+const KEY_ABSENT: &str = "Validator sent no ML-KEM key; a fingerprint is pinned";
+/// Refusal of a configured fingerprint that is not 64 hex characters.
+const BAD_FINGERPRINT: &str = "validatorKeyFingerprint must be 64 hex characters";
+/// Refusal of a subscription (always plaintext WebSocket) while encryption is on.
+const PLAINTEXT_SUBSCRIPTION: &str = "Subscriptions are not encrypted; refused while encryption is on (set allowPlaintextSubscriptions to allow)";
+
+/// A validator key fingerprint as stored: 64 hex characters, either case, lowercased.
+fn normalize_fingerprint(fingerprint: &str) -> Result<String> {
+    if fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(fingerprint.to_ascii_lowercase())
+    } else {
+        Err(KnishIOError::custom(BAD_FINGERPRINT))
+    }
+}
+
+/// Check the validator's advertised ML-KEM key (standard base64) against a pinned
+/// fingerprint: the lowercase hex SHA-256 of the raw key bytes, the validator's
+/// `kem_fingerprint` rule. An absent key or an invalid encoding is refused.
+fn check_pinned_key(pinned: &str, key: Option<&str>) -> std::result::Result<(), &'static str> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let key = key.ok_or(KEY_ABSENT)?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(key)
+        .map_err(|_| KEY_MISMATCH)?;
+    if hex::encode(Sha256::digest(&raw)) == pinned {
+        Ok(())
+    } else {
+        Err(KEY_MISMATCH)
+    }
+}
+
 /// Light parse of a GraphQL body's operation type + root field name, for the
 /// CipherHash bypass decision (no full GraphQL parse needed). Operation type is the
 /// first `query`/`mutation`/`subscription` keyword (default `query` for an anonymous
@@ -194,6 +230,14 @@ pub struct ClientConfig {
     pub tcp_keepalive: Option<Duration>,
     /// Accept invalid TLS certificates (for self-signed certs in dev)
     pub insecure_tls: bool,
+    /// Pinned fingerprint of the validator's ML-KEM key: 64 hex characters, the lowercase hex
+    /// SHA-256 of the raw key. When set, a key from sign-in that does not match is refused and
+    /// encrypted requests fail. `with_config` cannot return an error, so a malformed value is
+    /// kept as given and matches no key; `set_validator_key_fingerprint` reports it instead.
+    pub validator_key_fingerprint: Option<String>,
+    /// Allow subscriptions, which travel as plaintext WebSocket messages, while encryption is
+    /// on. Default `false`: `subscribe` refuses them.
+    pub allow_plaintext_subscriptions: bool,
 }
 
 /// Subscription handle for managing active subscriptions
@@ -219,6 +263,12 @@ pub struct GraphQLClient {
     /// The validator's advertised ML-KEM public key (the CipherHash encryption
     /// target), learned at auth.
     pubkey: Option<String>,
+    /// Pinned fingerprint of the validator's ML-KEM key (lowercase hex SHA-256), if any.
+    validator_key_fingerprint: Option<String>,
+    /// Why the last advertised validator key was refused; encrypted requests return it.
+    key_refusal: Option<String>,
+    /// Whether `subscribe` may open a plaintext WebSocket while encryption is on.
+    allow_plaintext_subscriptions: bool,
     /// The wallet that signed the login (AUTH, or the ContinuID pointer's USER wallet) — holds
     /// the ML-KEM private key that decrypts CipherHash responses addressed to us.
     wallet: Option<crate::wallet::Wallet>,
@@ -274,6 +324,8 @@ impl Default for ClientConfig {
             keep_alive_timeout: Duration::from_secs(90),
             tcp_keepalive: Some(Duration::from_secs(60)),
             insecure_tls: false,
+            validator_key_fingerprint: None,
+            allow_plaintext_subscriptions: false,
         }
     }
 }
@@ -307,11 +359,18 @@ impl GraphQLClient {
             Client::new()
         });
 
+        let validator_key_fingerprint = client_config
+            .validator_key_fingerprint
+            .map(|fp| normalize_fingerprint(&fp).unwrap_or(fp));
+
         GraphQLClient {
             server_uri: server_uri.into(),
             socket_config: None,
             auth_token: None,
             pubkey: None,
+            validator_key_fingerprint,
+            key_refusal: None,
+            allow_plaintext_subscriptions: client_config.allow_plaintext_subscriptions,
             wallet: None,
             encrypt: false,
             http_client: Arc::new(http_client),
@@ -338,6 +397,9 @@ impl GraphQLClient {
     ///
     /// `pubkey` is the validator's ML-KEM public key and `wallet` the client's AUTH
     /// wallet; both are required before the CipherHash transport can encrypt.
+    ///
+    /// With a pinned fingerprint, a key that is absent or does not match is not stored;
+    /// the refusal is recorded and every encrypted request fails with it.
     pub fn set_auth_data(
         &mut self,
         token: String,
@@ -345,8 +407,47 @@ impl GraphQLClient {
         wallet: Option<crate::wallet::Wallet>,
     ) {
         self.auth_token = Some(token);
-        self.pubkey = pubkey;
         self.wallet = wallet;
+        match self.check_validator_key(pubkey.as_deref()) {
+            Ok(()) => {
+                self.pubkey = pubkey;
+                self.key_refusal = None;
+            }
+            Err(refusal) => {
+                self.pubkey = None;
+                self.key_refusal = Some(refusal.to_string());
+            }
+        }
+    }
+
+    /// Check a validator ML-KEM key (standard base64) against the pinned fingerprint.
+    /// Always passes when no fingerprint is pinned.
+    pub fn check_validator_key(&self, pubkey: Option<&str>) -> Result<()> {
+        match self.validator_key_fingerprint.as_deref() {
+            Some(pinned) => check_pinned_key(pinned, pubkey).map_err(KnishIOError::custom),
+            None => Ok(()),
+        }
+    }
+
+    /// Pin (or with `None`, unpin) the fingerprint of the validator's ML-KEM key: 64 hex
+    /// characters, either case. A stored key that does not match the new pin is dropped.
+    pub fn set_validator_key_fingerprint(&mut self, fingerprint: Option<String>) -> Result<()> {
+        self.validator_key_fingerprint = fingerprint
+            .as_deref()
+            .map(normalize_fingerprint)
+            .transpose()?;
+        if self.pubkey.is_some() {
+            if let Err(refusal) = self.check_validator_key(self.pubkey.as_deref()) {
+                self.pubkey = None;
+                self.key_refusal = Some(refusal.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Allow subscriptions (plaintext WebSocket) while encryption is on. Default `false`.
+    pub fn set_allow_plaintext_subscriptions(&mut self, allow: bool) {
+        self.allow_plaintext_subscriptions = allow;
     }
 
     /// Set server URI
@@ -437,6 +538,9 @@ impl GraphQLClient {
         let encrypt_this = self.encrypt && self.should_encrypt(&payload);
 
         let (body, wallet) = if encrypt_this {
+            if let Some(refusal) = &self.key_refusal {
+                return Err(KnishIOError::custom(refusal.clone()));
+            }
             let wallet = self.wallet.as_ref().ok_or_else(|| {
                 KnishIOError::custom(
                     "CipherHash: encryption is enabled but no ML-KEM transport key is available \
@@ -559,10 +663,17 @@ impl GraphQLClient {
     }
 
     /// Subscribe to GraphQL subscription (WebSocket-based)
+    ///
+    /// Subscriptions travel as plaintext WebSocket messages, so they are refused while
+    /// encryption is on unless `allow_plaintext_subscriptions` is set.
     pub async fn subscribe<F>(&mut self, request: GraphQLRequest, mut callback: F) -> Result<()>
     where
         F: FnMut(GraphQLResponse) + Send + 'static,
     {
+        if self.encrypt && !self.allow_plaintext_subscriptions {
+            return Err(KnishIOError::custom(PLAINTEXT_SUBSCRIPTION));
+        }
+
         let socket_config = self
             .socket_config
             .as_ref()
@@ -810,6 +921,179 @@ mod cipher_hash_transport_tests {
                 .contains("CipherHash: encryption is enabled but no ML-KEM transport key"),
             "expected the fail-closed error, got: {err}"
         );
+    }
+
+    // ── Validator ML-KEM key pin ─────────────────────────────────────────────────────────
+
+    /// Fingerprint of `ones_key()`: SHA-256 of 1,568 bytes of 0x01.
+    const PIN_ONES: &str = "2580b8f4d43523776340a2895a99bcb943f42f6aa46ff7d35692ac7b2113aa8a";
+    /// Fingerprint of 1,568 bytes of 0x02, which `ones_key()` does not match.
+    const PIN_TWOS: &str = "804da2290fddcb44d163679b0f6f64eeff2b1fc47d44778075fbd3b4c85f178e";
+
+    /// The validator key fixture: standard base64 of 1,568 bytes of 0x01.
+    fn ones_key() -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode([1u8; 1568])
+    }
+
+    fn pinned_client(pin: &str) -> Result<GraphQLClient> {
+        let mut c = client();
+        c.set_validator_key_fingerprint(Some(pin.to_string()))?;
+        Ok(c)
+    }
+
+    fn balance() -> GraphQLRequest {
+        create_query_request("query { Balance { address } }", None)
+    }
+
+    /// The error `result` carries, or a test failure naming `what` if it was accepted.
+    fn refused<T: std::fmt::Debug>(
+        result: Result<T>,
+        what: &str,
+    ) -> std::result::Result<KnishIOError, Box<dyn std::error::Error>> {
+        match result {
+            Ok(accepted) => Err(format!("{what}, but it was accepted: {accepted:?}").into()),
+            Err(err) => Ok(err),
+        }
+    }
+
+    /// (a) A key that matches the pin is stored. The pin is accepted in either case.
+    #[test]
+    fn pinned_key_that_matches_is_stored() -> TestResult {
+        let mut c = pinned_client(&PIN_ONES.to_uppercase())?;
+        c.check_validator_key(Some(&ones_key()))?;
+        c.set_auth_data("T".into(), Some(ones_key()), None);
+        assert_eq!(c.pubkey, Some(ones_key()), "a matching key is stored");
+        assert_eq!(c.key_refusal, None);
+        Ok(())
+    }
+
+    /// (b) A key that does not match is refused with the message and never stored; encrypted
+    /// requests then fail with the refusal.
+    #[tokio::test]
+    async fn pinned_key_that_does_not_match_is_refused() -> TestResult {
+        let mut c = pinned_client(PIN_TWOS)?;
+        for key in [ones_key(), "not base64!".to_string()] {
+            let err = refused(
+                c.check_validator_key(Some(&key)),
+                "a key that does not match the pin must be refused",
+            )?;
+            assert!(err.to_string().contains(KEY_MISMATCH), "got: {err}");
+        }
+
+        c.set_encryption(true);
+        c.set_auth_data("T".into(), Some(ones_key()), None);
+        assert_eq!(c.pubkey, None, "a refused key is never stored");
+        let err = refused(
+            c.query(balance()).await,
+            "an encrypted request after a refused key must not be sent",
+        )?;
+        assert!(err.to_string().contains(KEY_MISMATCH), "got: {err}");
+        Ok(())
+    }
+
+    /// A pin set after sign-in drops a stored key that does not match it.
+    #[test]
+    fn pin_set_after_sign_in_drops_a_key_that_does_not_match() -> TestResult {
+        let mut c = client();
+        c.set_auth_data("T".into(), Some(ones_key()), None);
+        c.set_validator_key_fingerprint(Some(PIN_TWOS.to_string()))?;
+        assert_eq!(c.pubkey, None);
+        assert_eq!(c.key_refusal.as_deref(), Some(KEY_MISMATCH));
+        Ok(())
+    }
+
+    /// (c) With no pin, any key is stored, as before.
+    #[test]
+    fn without_a_pin_any_key_is_stored() -> TestResult {
+        let mut c = client();
+        c.check_validator_key(Some(&ones_key()))?;
+        c.check_validator_key(None)?;
+        c.set_auth_data("T".into(), Some(ones_key()), None);
+        assert_eq!(c.pubkey, Some(ones_key()));
+        assert_eq!(c.key_refusal, None);
+        Ok(())
+    }
+
+    /// (d) A pin with no advertised key is refused.
+    #[tokio::test]
+    async fn pinned_key_that_is_absent_is_refused() -> TestResult {
+        let mut c = pinned_client(PIN_ONES)?;
+        let err = refused(
+            c.check_validator_key(None),
+            "a pin with no key must be refused",
+        )?;
+        assert!(err.to_string().contains(KEY_ABSENT), "got: {err}");
+
+        c.set_encryption(true);
+        c.set_auth_data("T".into(), None, None);
+        assert_eq!(c.key_refusal.as_deref(), Some(KEY_ABSENT));
+        let err = refused(
+            c.query(balance()).await,
+            "an encrypted request with a refused key must not be sent",
+        )?;
+        assert!(err.to_string().contains(KEY_ABSENT), "got: {err}");
+        Ok(())
+    }
+
+    /// (e) A fingerprint that is not 64 hex characters is refused at configuration.
+    #[test]
+    fn malformed_fingerprint_is_refused_at_configuration() -> TestResult {
+        let mut c = client();
+        let non_hex = "g".repeat(64);
+        for bad in [&PIN_ONES[..63], non_hex.as_str()] {
+            let err = refused(
+                c.set_validator_key_fingerprint(Some(bad.to_string())),
+                "a malformed fingerprint must be refused",
+            )?;
+            assert!(err.to_string().contains(BAD_FINGERPRINT), "got: {err}");
+        }
+        assert_eq!(c.validator_key_fingerprint, None, "nothing is pinned");
+        Ok(())
+    }
+
+    // ── Subscriptions while encrypting ───────────────────────────────────────────────────
+
+    /// Subscriptions are plaintext WebSocket traffic: refused while encryption is on, unless
+    /// the opt-in is set; the opted-in call then fails at the (absent) socket instead.
+    #[tokio::test]
+    async fn subscriptions_are_refused_while_encrypting() -> TestResult {
+        let request =
+            || create_subscription_request("subscription { ActiveWallet { address } }", None, None);
+
+        let mut c = client();
+        c.set_encryption(true);
+        let err = refused(
+            c.subscribe(request(), |_| {}).await,
+            "a plaintext subscription must be refused while encrypting",
+        )?;
+        assert!(
+            err.to_string().contains(PLAINTEXT_SUBSCRIPTION),
+            "got: {err}"
+        );
+
+        c.set_allow_plaintext_subscriptions(true);
+        let err = refused(
+            c.subscribe(request(), |_| {}).await,
+            "no socket is configured",
+        )?;
+        assert!(
+            err.to_string()
+                .contains("Socket not configured for subscriptions"),
+            "the opt-in must pass the guard, got: {err}"
+        );
+
+        let mut plain = client();
+        let err = refused(
+            plain.subscribe(request(), |_| {}).await,
+            "no socket is configured",
+        )?;
+        assert!(
+            err.to_string()
+                .contains("Socket not configured for subscriptions"),
+            "encryption off must pass the guard, got: {err}"
+        );
+        Ok(())
     }
 
     /// A bypassed operation is NOT blocked by the missing-key check — it is allowed

@@ -16,8 +16,23 @@ detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Added
+
+- Validator key pin: `ClientConfig::validator_key_fingerprint`,
+  `GraphQLClient::set_validator_key_fingerprint` and `KnishIOClient::set_validator_key_fingerprint`
+  (64 hex characters, the lowercase hex SHA-256 of the validator's raw ML-KEM public key, as the
+  validator computes its `kem_fingerprint`). With a pin set, both sign-in paths return an error for
+  a key that is absent, not strict base64 or of another fingerprint before a token is stored, and an
+  encrypted request fails with the refusal. Without it, any key is accepted as before.
+- `check_molecule::verify_from_server_data_expecting(data, expected_signer_address)`: verifies only
+  if the signing wallet address (`atoms[0].wallet_address`, the address the signature binds) equals
+  the expected one.
+
 ### Changed
 
+- `GraphQLClient::subscribe` refuses while encryption is on, because subscriptions are not
+  encrypted, unless `ClientConfig::allow_plaintext_subscriptions` or
+  `set_allow_plaintext_subscriptions(true)` opts in. Clients without encryption are unaffected.
 - The `kcore` feature now requires Knish.IO Crypto Core 0.5.0 (was 0.2.1): `knishio-kcore` 0.5.0
   binds the full kcore 0.5.0 API (sealed messages, ML-DSA-87, AES-256-GCM, random bytes) and
   moves the WOTS+ entry points the SDK uses into `knishio_kcore::advanced`, where they return
