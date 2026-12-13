@@ -1,28 +1,30 @@
-Knish.IO Crypto Core
+knishio-kcore (Rust binding for Knish.IO Crypto Core)
 Copyright (C) 2026 WishKnish Corp.
 
-This software is licensed under the GNU General Public License, version 3 or
+This crate is licensed under the GNU General Public License, version 3 or
 (at your option) any later version (GPL-3.0-or-later); see LICENSE.
 
 WishKnish Corp. is preparing a commercial licence for use in proprietary
 products.
 
-Third-party components
-----------------------
+Third-party components vendored or linked
+-----------------------------------------
 
-mlkem-native (git submodule external/mlkem-native)
+Knish.IO Crypto Core C sources (vendored in vendor/kcore/, pinned in vendor/kcore/VENDOR.json)
+  Licence: GPL-3.0-or-later; Copyright (C) 2026 WishKnish Corp.
+
+mlkem-native (vendored under vendor/kcore/external/mlkem-native)
   Licence: Apache-2.0 OR ISC OR MIT; see LICENSE-mlkem-native.
 
-mldsa-native (git submodule external/mldsa-native)
+mldsa-native (vendored under vendor/kcore/external/mldsa-native)
   Licence: Apache-2.0 OR ISC OR MIT; see LICENSE-mldsa-native.
 
-OpenSSL 3.5.9 libcrypto (https://www.openssl.org/), statically linked
-  The default build on native targets links a trimmed static libcrypto for AES-256-GCM
-  (scripts/build-openssl-default.sh, source pinned in fips/openssl.pin), and the optional FIPS
-  build (`libkcore-fips`) links libcrypto 3.5.9 statically to load the OpenSSL FIPS Provider.
-  Licence: Apache-2.0; see `LICENSE-openssl.txt` in those packages.
+BearSSL (vendored subset under vendor/kcore/external/bearssl, https://www.bearssl.org/)
+  Constant-time AES-256-GCM (aes_ct, ghash_ctmul32) used when building from vendored source
+  (KNISHIO_KCORE_DIR and KNISHIO_KCORE_FIPS_DIR unset).
+  Licence: MIT; see LICENSE-bearssl.
 
-BearSSL (vendored subset external/bearssl, https://www.bearssl.org/)
-  AES-256-GCM in the WebAssembly build (aes_ct, ghash_ctmul32); commit and file hashes in
-  external/bearssl/PIN.
-  Licence: MIT; see `LICENSE-bearssl` in that package.
+OpenSSL 3.5.9 libcrypto (https://www.openssl.org/)
+  Linked statically inside prebuilt kcore release packages when KNISHIO_KCORE_DIR is set, and
+  inside libkcore-fips.so.1 when KNISHIO_KCORE_FIPS_DIR / feature `fips` is used on Linux.
+  Licence: Apache-2.0; see LICENSE-openssl.txt in those packages.

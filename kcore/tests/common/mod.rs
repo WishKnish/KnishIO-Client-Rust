@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! Test helpers: hex, bit flips, and a reader for the shared known-answer file
 //! (`tests/fixtures/crypto-core-vectors.json`, a byte-identical copy of the monorepo master
 //! `sdks/shared-test-results/crypto-core-vectors.json`). The file holds only objects, arrays,

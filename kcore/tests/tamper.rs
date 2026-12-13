@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! T3: one flipped bit anywhere in a sealed message (KEM ciphertext, IV, body, tag), a changed or
 //! missing aad, a truncation or another secret key makes `open` fail with `Rejected`; a changed
 //! message or context makes `verify` return false.

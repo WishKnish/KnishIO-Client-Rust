@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! kcore_cli: the Rust lane of the cross-binding matrix (scripts/crypto-core-matrix.sh in the
 //! KnishIOClientSDK monorepo). An example, never part of the published API.
 //!

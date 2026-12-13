@@ -1,3 +1,6 @@
+#![cfg(not(knishio_kcore_fips))]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! T6: introspection of the linked default build.
 use knishio_kcore::{
     abi_version, fips_mode, last_indicator, mlkem1024, module_info, random, VERSION,

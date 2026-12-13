@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! T4: arguments the binding refuses itself with `BadArgument` before calling kcore: wrong key
 //! lengths, inputs shorter than the overhead, inputs over 1 GiB, a 256-byte context and
 //! out-of-range output lengths. `verify` instead returns false for a wrong key or signature length.

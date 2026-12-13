@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! T7: the README's quick-start example is the example file, and it runs and prints `ok`. Also the
 //! CLI helper's exit-code contract (0, 2 BADARG, 3 REJECTED) that the cross-binding matrix relies
 //! on.

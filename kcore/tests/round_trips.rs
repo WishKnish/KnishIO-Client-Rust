@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! T2: round trips through both ML-KEM sets, ML-DSA-87 and AES-256-GCM, with empty and non-empty
 //! associated data or context, empty inputs and a 1 MiB plaintext.
 mod common;

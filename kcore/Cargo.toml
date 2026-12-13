@@ -13,6 +13,11 @@ categories = ["cryptography", "api-bindings"]
 links = "kcore"
 build = "build.rs"
 
+[features]
+# Require KNISHIO_KCORE_FIPS_DIR pointing at an installed libkcore-fips package (Linux only);
+# refuses compiling the vendored non-FIPS C source.
+fips = []
+
 [dependencies]
 zeroize = "1.9"
 

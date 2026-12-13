@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! T5: randomness comes from inside kcore on every call: two seals of the same input, two hedged
 //! signatures, two key pairs and two `random` outputs all differ.
 mod common;

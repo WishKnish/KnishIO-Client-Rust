@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! Safe Rust binding of Knish.IO Crypto Core 0.5.0 (`include/kcore.h`), linked statically from the
 //! release package named by `KNISHIO_KCORE_DIR` at build time.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 WishKnish Corp.
 //! Provides the static Knish.IO Crypto Core (kcore) library, in one of two ways.
 //!
 //! - `KNISHIO_KCORE_DIR` set: link the static archive of an extracted kcore release package (the
@@ -23,6 +25,10 @@ const MISSING: &str =
     "KNISHIO_KCORE_DIR must point at an extracted Knish.IO Crypto Core 0.5.0 package \
      (lib/libkcore.a, or lib/libkcore_static.a for windows-x64)";
 
+const MISSING_FIPS: &str =
+    "KNISHIO_KCORE_FIPS_DIR must point at an installed Knish.IO Crypto Core FIPS package \
+     (Linux only: include/kcore.h and lib/libkcore-fips.so)";
+
 /// The value of `#define <name> <n>` in `header`, if present.
 fn define(header: &str, name: &str) -> Option<u32> {
     define_word(header, name)?.parse().ok()
@@ -38,8 +44,10 @@ fn define_word<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// Checks that `dir/include/kcore.h` is kcore 0.5.x and returns its `KCORE_VERSION_STRING`.
-fn check_version(dir: &Path, missing: &str) -> String {
+/// Checks that `dir/include/kcore.h` is a supported ABI-1 kcore version and returns its
+/// `KCORE_VERSION_STRING`. When `allow_v06` is true (used for `libkcore-fips`, whose ABI 1 is
+/// strictly additive), both 0.5.x and 0.6.x headers are accepted.
+fn check_version(dir: &Path, missing: &str, allow_v06: bool) -> String {
     let path = dir.join("include").join("kcore.h");
     println!("cargo:rerun-if-changed={}", path.display());
     let header = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{missing}"));
@@ -47,7 +55,8 @@ fn check_version(dir: &Path, missing: &str) -> String {
         define(&header, "KCORE_VERSION_MAJOR"),
         define(&header, "KCORE_VERSION_MINOR"),
     );
-    if found != (Some(0), Some(5)) {
+    let ok_minor = found == (Some(0), Some(5)) || (allow_v06 && found == (Some(0), Some(6)));
+    if !ok_minor {
         let shown = match found {
             (Some(major), Some(minor)) => format!("{major}.{minor}"),
             _ => "an unknown version".to_string(),
@@ -57,12 +66,42 @@ fn check_version(dir: &Path, missing: &str) -> String {
     match define_word(&header, "KCORE_VERSION_STRING")
         .and_then(|word| word.strip_prefix('"')?.strip_suffix('"'))
     {
-        Some(version) if version.starts_with("0.5.") => version.to_string(),
+        Some(version)
+            if version.starts_with("0.5.") || (allow_v06 && version.starts_with("0.6.")) =>
+        {
+            version.to_string()
+        }
         _ => panic!(
-            "{missing}; {} has no 0.5.x KCORE_VERSION_STRING",
+            "{missing}; {} has an unsupported KCORE_VERSION_STRING",
             path.display()
         ),
     }
+}
+
+/// Links `libkcore-fips.so` dynamically from an installed FIPS package (Linux only).
+fn link_fips_package(dir: &Path, target_os: &str) -> PathBuf {
+    if target_os != "linux" {
+        panic!("KNISHIO_KCORE_FIPS_DIR / feature 'fips' is supported on Linux only (target_os={target_os})");
+    }
+    let lib = match dir.join("lib").canonicalize() {
+        Ok(lib)
+            if lib.join("libkcore-fips.so").is_file()
+                || lib.join("libkcore-fips.so.1").is_file() =>
+        {
+            lib
+        }
+        _ => panic!("{MISSING_FIPS}"),
+    };
+    let so = if lib.join("libkcore-fips.so.1").is_file() {
+        lib.join("libkcore-fips.so.1")
+    } else {
+        lib.join("libkcore-fips.so")
+    };
+    println!("cargo:rerun-if-changed={}", so.display());
+    println!("cargo:rustc-cfg=knishio_kcore_fips");
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-lib=dylib=kcore-fips");
+    so
 }
 
 /// Links the static archive of the extracted package `dir`; returns the archive path.
@@ -186,6 +225,7 @@ fn build_source(root: &Path, target_os: &str, target_arch: &str, out_dir: &Path)
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(knishio_kcore_source)");
+    println!("cargo:rustc-check-cfg=cfg(knishio_kcore_fips)");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     // docs.rs builds documentation only; skip compiling and linking there.
     if std::env::var_os("DOCS_RS").is_some() {
@@ -196,37 +236,51 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-env-changed=KNISHIO_KCORE_DIR");
+    println!("cargo:rerun-if-env-changed=KNISHIO_KCORE_FIPS_DIR");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let fips_feature = std::env::var_os("CARGO_FEATURE_FIPS").is_some();
 
-    let (version, archive) = match std::env::var_os("KNISHIO_KCORE_DIR") {
+    let (version, archive) = match std::env::var_os("KNISHIO_KCORE_FIPS_DIR") {
         Some(dir) if !dir.is_empty() => {
             let dir = PathBuf::from(dir);
-            let version = check_version(&dir, MISSING);
-            (
-                version,
-                link_package(&dir, &target_os, &target_env, &out_dir),
-            )
+            let version = check_version(&dir, MISSING_FIPS, true);
+            (version, link_fips_package(&dir, &target_os))
         }
-        _ => {
-            let root =
-                PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
-                    .join("vendor")
-                    .join("kcore");
-            let version = check_version(
-                &root,
-                "the vendored kcore source (vendor/kcore) is missing or is not kcore 0.5.x; \
-                 set KNISHIO_KCORE_DIR to an extracted kcore 0.5.0 package instead",
-            );
-            println!("cargo:rustc-cfg=knishio_kcore_source");
-            (
-                version,
-                build_source(&root, &target_os, &target_arch, &out_dir),
-            )
+        _ if fips_feature => {
+            panic!("feature 'fips' is enabled, so {MISSING_FIPS}");
         }
+        _ => match std::env::var_os("KNISHIO_KCORE_DIR") {
+            Some(dir) if !dir.is_empty() => {
+                let dir = PathBuf::from(dir);
+                let version = check_version(&dir, MISSING, false);
+                (
+                    version,
+                    link_package(&dir, &target_os, &target_env, &out_dir),
+                )
+            }
+            _ => {
+                let root = PathBuf::from(
+                    std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
+                )
+                .join("vendor")
+                .join("kcore");
+                let version = check_version(
+                    &root,
+                    "the vendored kcore source (vendor/kcore) is missing or is not kcore 0.5.x; \
+                     set KNISHIO_KCORE_DIR to an extracted kcore 0.5.0 package instead",
+                    false,
+                );
+                println!("cargo:rustc-cfg=knishio_kcore_source");
+                (
+                    version,
+                    build_source(&root, &target_os, &target_arch, &out_dir),
+                )
+            }
+        },
     };
     println!("cargo:rustc-env=KNISHIO_KCORE_VERSION={version}");
     println!(
