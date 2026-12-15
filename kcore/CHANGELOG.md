@@ -1,9 +1,20 @@
 # Changelog
 
 All notable changes to the `knishio-kcore` crate (the Rust binding of Knish.IO Crypto Core) are
-documented in this file. The crate's version equals the kcore version it links.
+documented in this file. The crate's minor version tracks the kcore 0.5.x ABI it links.
 
-## [0.5.0] — Unreleased
+## [0.5.1] — 2026-12-14
+
+### Added
+
+- Fail-closed `fips` Cargo feature requiring `KNISHIO_KCORE_FIPS_DIR` pointing at an installed
+  `libkcore-fips` package (Linux only; refuses compiling the vendored non-FIPS C source).
+- Standardized SPDX license headers across crate sources and tests, plus third-party `NOTICE`
+  attribution file synced with the kcore 0.5.0 distribution.
+- Tag-gated crates.io Trusted Publishing workflow (`.github/workflows/publish-kcore.yml`,
+  triggered by `kcore-v*` tags via `scripts/release-sdk.sh kcore-rust <version>`).
+
+## [0.5.0] — 2026-12-09
 
 ### Added
 
