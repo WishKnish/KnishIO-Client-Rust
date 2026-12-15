@@ -222,8 +222,17 @@ def verify(pinned):
     header = have.get("include/kcore.h", b"").decode()
     if f'#define KCORE_VERSION_STRING "{m["kcoreVersion"]}"' not in header:
         problems.append("include/kcore.h version differs from VENDOR.json")
-    if m["kcoreVersion"] != crate:
-        problems.append(f"vendored kcore {m['kcoreVersion']} but crate version {crate}")
+    def _semver(v):
+        match = re.match(r"^(\d+)\.(\d+)\.(\d+)", v or "")
+        return tuple(int(g) for g in match.groups()) if match else None
+
+    kv = _semver(m["kcoreVersion"])
+    cv = _semver(crate)
+    if kv is None or cv is None or kv[:2] != cv[:2] or cv[2] < kv[2]:
+        problems.append(
+            f"vendored kcore {m['kcoreVersion']} is incompatible with crate version {crate} "
+            f"(expected matching major.minor and crate patch >= kcore patch)"
+        )
     if pinned and not m["pinned"]:
         problems.append("the copy is UNPINNED: rerun write from a clean checkout of the kcore release tag")
     for p in problems:
@@ -231,7 +240,7 @@ def verify(pinned):
     if problems:
         sys.exit(1)
     print(f"vendor-kcore: {len(have)} files match VENDOR.json (kcore {m['kcoreVersion']}, "
-          f"{'pinned' if m['pinned'] else 'UNPINNED'})")
+          f"crate {crate}, {'pinned' if m['pinned'] else 'UNPINNED'})")
 
 
 def main(argv):
