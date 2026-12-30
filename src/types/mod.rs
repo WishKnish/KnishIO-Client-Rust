@@ -247,49 +247,6 @@ pub struct TradeRate {
     pub rate: f64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_isotope_conversion() {
-        assert_eq!(Isotope::V.as_str(), "V");
-        assert_eq!(Isotope::from_str("V"), Some(Isotope::V));
-        assert_eq!(Isotope::from_str("X"), None);
-    }
-
-    #[test]
-    fn test_meta_item() {
-        let meta = MetaItem::new("key", "value");
-        assert_eq!(meta.key, "key");
-        assert_eq!(meta.value.as_deref(), Some("value"));
-    }
-
-    #[test]
-    fn test_meta_item_serde_keeps_null_and_empty_apart() {
-        let items = vec![
-            MetaItem {
-                key: "n".to_string(),
-                value: None,
-            },
-            MetaItem::new("e", ""),
-        ];
-        let json = serde_json::to_string(&items).unwrap();
-        assert_eq!(json, r#"[{"key":"n","value":null},{"key":"e","value":""}]"#);
-        let back: Vec<MetaItem> = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, items);
-    }
-
-    #[test]
-    fn test_isotope_serialization() {
-        let isotope = Isotope::V;
-        let json = serde_json::to_string(&isotope).unwrap();
-        assert_eq!(json, "\"V\"");
-
-        let deserialized: Isotope = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized, isotope);
-    }
-}
 /// Options for Atom JSON serialization (2025 Rust patterns)
 #[derive(Debug, Clone)]
 pub struct AtomJsonOptions {
@@ -365,5 +322,49 @@ impl Default for MoleculeFromJsonOptions {
             validate_structure: true,
             strict_mode: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_isotope_conversion() {
+        assert_eq!(Isotope::V.as_str(), "V");
+        assert_eq!(Isotope::from_str("V"), Some(Isotope::V));
+        assert_eq!(Isotope::from_str("X"), None);
+    }
+
+    #[test]
+    fn test_meta_item() {
+        let meta = MetaItem::new("key", "value");
+        assert_eq!(meta.key, "key");
+        assert_eq!(meta.value.as_deref(), Some("value"));
+    }
+
+    #[test]
+    fn test_meta_item_serde_keeps_null_and_empty_apart() {
+        let items = vec![
+            MetaItem {
+                key: "n".to_string(),
+                value: None,
+            },
+            MetaItem::new("e", ""),
+        ];
+        let json = serde_json::to_string(&items).unwrap();
+        assert_eq!(json, r#"[{"key":"n","value":null},{"key":"e","value":""}]"#);
+        let back: Vec<MetaItem> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, items);
+    }
+
+    #[test]
+    fn test_isotope_serialization() {
+        let isotope = Isotope::V;
+        let json = serde_json::to_string(&isotope).unwrap();
+        assert_eq!(json, "\"V\"");
+
+        let deserialized: Isotope = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized, isotope);
     }
 }
