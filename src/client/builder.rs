@@ -492,7 +492,7 @@ impl ClientBuilder {
         self.validate()?;
 
         // Build a pre-configured GraphQLClient if none was provided
-        let graphql_client = self.graphql_client.clone().unwrap_or_else(|| {
+        let mut graphql_client = self.graphql_client.clone().unwrap_or_else(|| {
             let client_config = ClientConfig {
                 max_connections: 100,
                 connect_timeout: Duration::from_secs(self.connection_timeout.unwrap_or(10)),
@@ -515,6 +515,9 @@ impl ClientBuilder {
             let uri = self.uris.first().cloned().unwrap_or_default();
             GraphQLClient::with_config(uri, client_config, retry_config)
         });
+        if !self.custom_headers.is_empty() {
+            graphql_client.set_default_headers(&self.custom_headers)?;
+        }
 
         // Create the client with the pre-configured GraphQL client
         let mut client = KnishIOClient::new(

@@ -60,15 +60,7 @@ impl MutationCreateIdentifier {
         if let Some(ref mut molecule) = self.propose_molecule.get_molecule_mut() {
             molecule.init_identifier_creation(&params.r#type, &params.contact, &params.code)?;
 
-            // Sign with empty params (matches JS: this.$__molecule.sign({}))
-            molecule.sign(
-                None,  // empty bundle for sign({})
-                false, // anonymous = false
-                true,  // compressed = true
-            )?;
-
-            // Check molecule (matches JS: this.$__molecule.check())
-            molecule.check(None)?;
+            molecule.sign_checked(None, false)?;
         }
 
         Ok(())

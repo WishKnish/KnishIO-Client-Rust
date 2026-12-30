@@ -34,31 +34,10 @@ impl Subscribe for WalletStatusSubscribe {
         r#"
         subscription onWalletStatus($bundle: String!, $token: String!) {
             WalletStatus(bundle: $bundle, token: $token) {
-                address,
-                position,
-                amount,
-                characters,
-                batchId,
-                createdAt,
-                token {
-                    slug,
-                    name,
-                    fungibility,
-                    supply,
-                    decimals,
-                    amount,
-                    icon,
-                    createdAt
-                },
-                metas {
-                    molecularHash,
-                    position,
-                    metaType,
-                    metaId,
-                    key,
-                    value,
-                    createdAt,
-                }
+                bundle,
+                token,
+                admission,
+                balance,
             }
         }
         "#

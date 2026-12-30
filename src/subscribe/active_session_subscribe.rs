@@ -35,15 +35,9 @@ impl Subscribe for ActiveSessionSubscribe {
         subscription onActiveUser($metaType: String!, $metaId: String!) {
             ActiveUser(metaType: $metaType, metaId: $metaId) {
                 bundleHash,
-                meta {
-                    molecularHash,
-                    position,
-                    metaType,
-                    metaId,
-                    key,
-                    value,
-                    createdAt,
-                },
+                metaType,
+                metaId,
+                jsonData,
                 createdAt,
                 updatedAt,
             }

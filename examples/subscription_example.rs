@@ -7,7 +7,7 @@ use knishio_client::subscribe::{
     ActiveSessionSubscribe, ActiveWalletSubscribe, CreateMoleculeSubscribe, Subscribe,
     SubscriptionEvent, SubscriptionManager, WalletStatusSubscribe,
 };
-use knishio_client::{GraphQLClient, KnishIOClient};
+use knishio_client::{GraphQLClient, KnishIOClient, SocketConfig};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
@@ -17,14 +17,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("KnishIO Rust SDK Subscription System Demo");
     println!("==========================================");
 
-    // Initialize the KnishIO client
+    // Initialize the KnishIO client. Subscriptions need a socket configuration and a validator
+    // that listens there: a subscribe call returns an error when it cannot connect.
     let client = KnishIOClient::new(
-        "ws://localhost:8080".to_string(), // WebSocket endpoint
-        Some("default".to_string()),       // Cell slug
-        None,                              // Socket config (auto-generated)
-        None,                              // GraphQL client (auto-generated)
-        Some(3),                           // Server SDK version
-        Some(true),                        // Enable logging
+        "http://localhost:8080/graphql".to_string(), // GraphQL endpoint
+        Some("default".to_string()),                 // Cell slug
+        Some(local_socket()),                        // Subscription socket
+        None,                                        // GraphQL client (auto-generated)
+        Some(3),                                     // Server SDK version
+        Some(true),                                  // Enable logging
     );
 
     // Set a secret for the client session
@@ -195,6 +196,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The subscription socket of a local validator
+fn local_socket() -> SocketConfig {
+    SocketConfig {
+        socket_uri: "ws://localhost:8080/graphql/ws".to_string(),
+        ..SocketConfig::default()
+    }
+}
+
 /// Example of using subscriptions with the lower-level API directly
 #[allow(dead_code)]
 async fn advanced_subscription_example() -> Result<(), Box<dyn std::error::Error>> {
@@ -202,7 +211,11 @@ async fn advanced_subscription_example() -> Result<(), Box<dyn std::error::Error
     println!("=============================");
 
     // Create GraphQL client directly (note: new() does not return Result)
-    let graphql_client = Arc::new(GraphQLClient::new("ws://localhost:8080"));
+    let graphql_client = Arc::new(GraphQLClient::with_socket(
+        "http://localhost:8080/graphql",
+        local_socket(),
+        false, // encrypt
+    ));
 
     // Create subscription manager
     let manager = SubscriptionManager::new(graphql_client.clone());
@@ -257,9 +270,12 @@ async fn error_handling_example() -> Result<(), Box<dyn std::error::Error>> {
     println!("=====================");
 
     let client = KnishIOClient::new(
-        "ws://invalid-endpoint:9999".to_string(), // Invalid endpoint
+        "http://invalid-endpoint:9999/graphql".to_string(), // Invalid endpoint
         None,
-        None,
+        Some(SocketConfig {
+            socket_uri: "ws://invalid-endpoint:9999/graphql/ws".to_string(),
+            ..SocketConfig::default()
+        }),
         None,
         None,
         Some(true),

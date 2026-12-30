@@ -54,11 +54,7 @@ impl MutationCreateWallet {
             // In JS, this would be molecule.initWalletCreation(wallet) with default empty AtomMeta
             molecule.init_wallet_creation(wallet, Vec::new())?;
 
-            // Sign with empty params (matches JS: this.$__molecule.sign({}))
-            molecule.sign(None, false, true)?;
-
-            // Check molecule (matches JS: this.$__molecule.check())
-            molecule.check(None)?;
+            molecule.sign_checked(None, false)?;
         }
 
         Ok(())
@@ -71,8 +67,7 @@ impl MutationCreateWallet {
 
         // Initialize wallet creation in molecule
         molecule.init_wallet_creation(wallet, Vec::new())?;
-        molecule.sign(None, false, true)?;
-        molecule.check(None)?;
+        molecule.sign_checked(None, false)?;
 
         Ok(Self::from_molecule(molecule))
     }

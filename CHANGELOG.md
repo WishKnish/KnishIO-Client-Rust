@@ -27,9 +27,67 @@ detail, the entry says so instead of guessing.
 - `check_molecule::verify_from_server_data_expecting(data, expected_signer_address)`: verifies only
   if the signing wallet address (`atoms[0].wallet_address`, the address the signature binds) equals
   the expected one.
+- `KnishIOError::UnknownOutcome`: a signed molecule was sent and the ledger's decision is not known
+  (connection lost, timeout, HTTP 408 or 5xx, unreadable reply, no or another molecule's result, or
+  the validator already holds a copy). It carries the molecular hash and a `RecoveryHandle`, which
+  can be serialized and stored; its secret and the signed molecule never appear in `Debug` or
+  messages.
+- `KnishIOError::MoleculeRefused`: the validator refused a signed molecule without executing it (HTTP
+  400, 401, 403, 404, 413 or 429; other requests still return `Custom` with the same text). It
+  carries the `RecoveryHandle` for `resubmit`.
+- `KnishIOError::MoleculeNotSent`: a molecule was signed but could not be sent (connection refused,
+  encryption or a check of the client failed). `error()` of its value is the original error, for
+  example `Network`, which such a write returned directly before; the text is the same. It carries
+  the `RecoveryHandle` too. `KnishIOError::recovery_handle()` returns the handle of any of these
+  errors.
+- `KnishIOClient::resolve_outcome(handle)` asks the validator for the decision, also without a
+  session and after a restart. `KnishIOClient::resubmit(handle)` sends the identical molecule once
+  more; without a valid session it first signs in for that one request and does not keep that
+  session. A stored handle that is still undecided reserves its signing position in a new client
+  too. `KnishIOClient::unresolved_molecules()` lists the open attempts, including refused and unsent
+  molecules and writes that were cancelled after they were signed. `GraphQLClient` has the first two as well. Validators without the
+  recovery operation answer "unknown", never "rejected".
+- `KnishIOClient::set_socket_config`, `GraphQLClient::set_socket_config`,
+  `GraphQLClient::set_default_headers`, `GraphQLClient::clear_auth_data` and socket controls on
+  `GraphQLClient` (`connect_socket`, `disconnect_socket`, `is_socket_connected`,
+  `subscription_ids`, `unsubscribe`).
 
 ### Changed
 
+- Clones of a client write one at a time per identity, and share the ContinuID head and a renewed
+  login. Simultaneous writes from two clones no longer sign from the same position. Different
+  identities do not wait for each other.
+- `KnishIOError::PositionUsed`: the position already signed another molecule, which is decided. Nothing
+  was signed. It appears when a validator reports a head that was used before.
+- Once a client signed a molecule, no client in the same process signs a different molecule, or a
+  login, at the same one-time position, until the process ends: not when it could not be sent, not
+  while its outcome is unknown, not after an HTTP refusal (400, 401, 403, 404, 413, 429) and not after
+  a decision. After a decision the client continues from the new ContinuID head. After a refusal, or when it could not be sent, send the same molecule with `resubmit(handle)`;
+  until then writes and logins from that head return `UnknownOutcome` with its handle. This also covers
+  molecules that you build and a mutation's `fill_molecule` signs. A molecule that you sign yourself
+  is known once you pass it to `propose_molecule`. Other processes and restarts are not covered: store
+  the handle.
+- The response about a rejected molecule, also from `mutation.execute(&graphql_client)`, carries its
+  `RecoveryHandle` (`Response::recovery_handle()`),
+  because a rejection for a temporary reason can only be retried with `resubmit`.
+- An attempt whose outcome was once unknown stays unknown until the ledger decides, also when a
+  resubmission is refused with an HTTP error.
+- No GraphQL request follows an HTTP redirect, so tokens stay with the configured server. A
+  redirected read fails; configure the address the server redirects to.
+- While a login's outcome is unknown, the client does not start another one on its own (to renew a
+  token or before an operation that needs a session): it returns the same error. A login the caller
+  requests is still sent.
+- `GraphQLClient::subscribe` takes `&self` and returns a `SubscriptionHandle` (was `()`).
+- Subscriptions need a socket configuration, and `KnishIOClient::new` now applies the one it is
+  given. Without one, `subscribe_*` returns an error.
+- Invalid input (for example, metadata without entries) is refused before the molecule is signed, so
+  it uses up no one-time key.
+- A login with an unusable ContinuID head (another token or bundle, no valid position or address)
+  fails instead of signing with a fresh AUTH wallet.
+- A login whose ContinuID head is a wallet that this secret does not derive, under OTS version 1
+  or 2, returns `KnishIOError::WalletCredential` and sends nothing. It used to sign in with a fresh
+  AUTH wallet, which gave an unproven session that could not write. A fresh AUTH wallet now signs
+  only a first login, or the one retry after the ledger rejected a login signed from the head.
 - `GraphQLClient::subscribe` refuses while encryption is on, because subscriptions are not
   encrypted, unless `ClientConfig::allow_plaintext_subscriptions` or
   `set_allow_plaintext_subscriptions(true)` opts in. Clients without encryption are unaffected.
@@ -42,6 +100,36 @@ detail, the entry says so instead of guessing.
   `KNISHIO_KCORE_DIR`: without it, `knishio-kcore` compiles the kcore 0.5.0 source it vendors. With
   it, the build links that 0.5.0 package as before; a 0.2.x package stops the build with the
   version message.
+
+### Fixed
+
+- `subscribe_create_molecule`, `subscribe_wallet_status`, `subscribe_active_wallet` and
+  `subscribe_active_session` opened no connection and never delivered an event. They now share one
+  `graphql-transport-ws` socket (`ws` or `wss`), return after the validator's acknowledgement or
+  with an error, stop individually, and resume after a lost connection for a limited number of
+  attempts. Connection state and subscription counts are the real ones.
+- A subscription that fails (refused by the validator, or its connection was lost for good) tells
+  its callback: the last event's `data` is `{ "errors": [...] }`, see `SubscriptionEvent::errors()`.
+- The wallet-status and active-session subscriptions asked for fields the validator does not have.
+- An expired token was refreshed after the molecule was signed, so the write that triggered the
+  refresh was rejected. It is now refreshed once, before the head is read.
+- A client whose session the validator had ended before the token expired sent that token again on
+  every call and could never write or resubmit. A read signs in again on the next call. A write
+  returns `MoleculeRefused` (HTTP 401) once: `resubmit` signs in and sends it again.
+- `KnishIOClient::set_uri` did not redirect requests. It now does, and a token is only sent to the
+  endpoint that issued it.
+- `GraphQLRequest::timeout`, `GraphQLRequest::headers` and the builder's custom headers were
+  ignored.
+- A login that was cancelled left the client believing that one was still running.
+- The `request_auth_token` log line no longer contains the token.
+- A ContinuID reply without the head field is reported as an invalid response, not as "Signature
+  malformed".
+
+### Removed
+
+- `SimpleWebSocketClient` and `SimpleSubscriptionManager` (module `subscribe::simple_websocket`),
+  which never connected, and the unused `graphql::SubscriptionHandle` with a stop channel.
+  `subscribe::SubscriptionHandle` is unchanged.
 
 ## [2.4.0] — 2026-12-07
 

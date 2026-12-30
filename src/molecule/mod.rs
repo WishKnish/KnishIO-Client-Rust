@@ -615,6 +615,9 @@ impl Molecule {
                 }
             }
 
+            #[cfg(test)]
+            signatures::record(self);
+
             Ok(last_position)
         } else {
             Err(KnishIOError::SignatureMalformed)
@@ -627,6 +630,40 @@ impl Molecule {
     /// matching the JS SDK pattern of `molecule.sign({})`.
     pub fn sign_default(&mut self) -> Result<Option<String>> {
         self.sign(None, false, true)
+    }
+
+    /// Check everything that does not need the signature, then sign (compressed) and check again.
+    /// Invalid input so fails before it spends the one-time key, and a key that signed another
+    /// molecule in this process is not used again.
+    ///
+    /// * `spends_source` - Whether the source wallet's balance is part of the check
+    pub(crate) fn sign_checked(
+        &mut self,
+        bundle: Option<String>,
+        spends_source: bool,
+    ) -> Result<()> {
+        use crate::check_molecule::CheckMolecule;
+
+        if self.atoms.is_empty() {
+            return Err(KnishIOError::AtomsMissing);
+        }
+        self.molecular_hash = Some(Atom::hash_atoms(&self.atoms, "base17")?);
+        let sender = self.source_wallet.clone().filter(|_| spends_source);
+        if let Err(error) =
+            CheckMolecule::new(self).and_then(|check| check.verify_payload(sender.as_ref()))
+        {
+            self.molecular_hash = None;
+            return Err(error);
+        }
+        let Some(secret) = self.secret.as_deref() else {
+            return Err(KnishIOError::MissingSecret);
+        };
+        let signer = generate_bundle_hash(secret);
+        let position = self.atoms[0].position.clone();
+        let hash = self.molecular_hash.clone().unwrap_or_default();
+        crate::recovery::sign_once(&signer, &position, &hash, || self.sign(bundle, false, true))?;
+        self.check(sender.as_ref())?;
+        Ok(())
     }
 
     /// Get normalized hash for signing
@@ -2248,6 +2285,37 @@ impl Molecule {
     /// Set parent molecule hashes for DAG linkage
     pub fn set_parent_hashes(&mut self, hashes: Vec<String>) {
         self.parent_hashes = hashes;
+    }
+}
+
+/// Every signature made by the test process
+#[cfg(test)]
+pub(crate) mod signatures {
+    use super::Molecule;
+    use std::sync::{Mutex, PoisonError};
+
+    /// Bundle, signing position and molecular hash
+    static LOG: Mutex<Vec<[String; 3]>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(molecule: &Molecule) {
+        let entry = [
+            molecule.bundle.clone().unwrap_or_default(),
+            molecule.atoms[0].position.clone(),
+            molecule.molecular_hash.clone().unwrap_or_default(),
+        ];
+        LOG.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+    }
+
+    /// The signing position and molecular hash of every signature of `bundle`, in order
+    pub(crate) fn of(bundle: &str) -> Vec<(String, String)> {
+        LOG.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|entry| entry[0] == bundle)
+            .map(|[_, position, hash]| (position.clone(), hash.clone()))
+            .collect()
     }
 }
 

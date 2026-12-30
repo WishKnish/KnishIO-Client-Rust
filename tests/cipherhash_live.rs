@@ -13,6 +13,7 @@
 //! encrypts the response back to that pubkey, which the client decrypts.
 
 use knishio_client::crypto::generate_secret_with_params;
+use knishio_client::crypto::verify_address_format;
 use knishio_client::wallet::{MlKemParameterSet, OtsVersion};
 use knishio_client::KnishIOClient;
 
@@ -98,15 +99,34 @@ async fn encrypted_query_round_trips_and_matches_plaintext() {
         .await
         .expect("plaintext queryBalance");
 
+    // Two empty replies are equal too: both must carry the wallet's 64-hex address
+    for (leg, wallet) in [("encrypted", &encrypted), ("plaintext", &plaintext)] {
+        assert!(
+            wallet.address.as_deref().is_some_and(verify_address_format),
+            "the {leg} reply has no usable address: {:?}",
+            wallet.address
+        );
+    }
     assert_eq!(
         encrypted.address, plaintext.address,
         "the CipherHash transport must be transparent: the encrypted and plaintext \
          responses for the same wallet must name the same address"
     );
     assert_eq!(
+        encrypted.position, plaintext.position,
+        "both replies must name the same position"
+    );
+    assert_eq!(
         encrypted.balance, plaintext.balance,
         "the CipherHash transport must be transparent: the encrypted and plaintext \
          responses for the same wallet must carry the same balance"
+    );
+
+    // The control: a token nobody holds has no wallet to compare
+    let unknown = client.query_balance("NOSUCHTOKEN", None).await;
+    assert!(
+        !unknown.is_ok_and(|w| w.address.as_deref().is_some_and(verify_address_format)),
+        "an unknown token must not return a usable wallet"
     );
 }
 

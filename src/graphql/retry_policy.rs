@@ -222,7 +222,15 @@ impl RetryPolicy {
     }
 
     /// Check if an error should trigger a retry
+    ///
+    /// A molecule whose outcome is unknown is never sent again automatically, whatever the
+    /// conditions.
     pub fn should_retry(&self, error: &KnishIOError) -> bool {
+        let error = match error {
+            KnishIOError::UnknownOutcome(_) => return false,
+            KnishIOError::MoleculeNotSent(unsent) => unsent.error(),
+            error => error,
+        };
         for condition in &self.retry_conditions {
             if self.matches_condition(condition, error) {
                 return true;
@@ -238,14 +246,14 @@ impl RetryPolicy {
                 matches!(error, KnishIOError::Network(_))
             }
             RetryCondition::ServerError => {
-                if let KnishIOError::Custom(msg) = error {
+                if let Some(msg) = error.text() {
                     msg.contains("HTTP error: 5") // Matches 5xx errors
                 } else {
                     false
                 }
             }
             RetryCondition::HttpStatus(status) => {
-                if let KnishIOError::Custom(msg) = error {
+                if let Some(msg) = error.text() {
                     msg.contains(&format!("HTTP error: {}", status))
                 } else {
                     false
@@ -256,14 +264,14 @@ impl RetryPolicy {
                 .to_lowercase()
                 .contains(&message_contains.to_lowercase()),
             RetryCondition::RateLimit => {
-                if let KnishIOError::Custom(msg) = error {
+                if let Some(msg) = error.text() {
                     msg.contains("HTTP error: 429") || msg.to_lowercase().contains("rate limit")
                 } else {
                     false
                 }
             }
             RetryCondition::Timeout => {
-                if let KnishIOError::Custom(msg) = error {
+                if let Some(msg) = error.text() {
                     msg.to_lowercase().contains("timeout")
                 } else {
                     false

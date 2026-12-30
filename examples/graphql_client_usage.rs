@@ -161,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Configure WebSocket
     let socket_config = SocketConfig {
-        socket_uri: "wss://api.knish.io/graphql".to_string(),
+        socket_uri: "wss://api.knish.io/graphql/ws".to_string(),
         app_key: "knishio".to_string(),
         connect_timeout: Some(Duration::from_secs(10)),
         keep_alive_interval: Some(Duration::from_secs(30)),
@@ -183,36 +183,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let subscription_request = create_subscription_request(
         r#"
-        subscription WalletUpdates($bundleHash: String!) {
-            walletStatusUpdated(bundleHash: $bundleHash) {
-                address
-                amount
-                updatedAt
+        subscription WalletUpdates($bundle: String!, $token: String!) {
+            WalletStatus(bundle: $bundle, token: $token) {
+                bundle
+                token
+                balance
             }
         }
         "#,
         Some(json!({
-            "bundleHash": "your-bundle-hash-here"
+            "bundle": "your-bundle-hash-here",
+            "token": "KNISH"
         })),
         Some("WalletUpdates".to_string()),
     );
 
-    // subscribe() returns Result<()> — the callback receives GraphQLResponse values
+    // subscribe() returns a handle; the callback receives GraphQLResponse values
     match ws_client
         .subscribe(subscription_request, |response| {
             println!("Subscription update: {:?}", response);
         })
         .await
     {
-        Ok(()) => {
+        Ok(subscription) => {
             println!("Subscription started");
 
             // Let it run for a bit
             sleep(Duration::from_secs(5)).await;
 
-            // Unsubscribe from all active subscriptions
-            ws_client.unsubscribe_all();
-            println!("Unsubscribed from all subscriptions");
+            subscription.unsubscribe();
+            println!("Unsubscribed");
         }
         Err(e) => {
             println!("Subscription failed (expected in demo): {}", e);

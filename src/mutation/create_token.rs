@@ -73,10 +73,7 @@ impl MutationCreateToken {
                 .as_deref()
                 .unwrap_or("")
                 .to_string();
-            molecule.sign(Some(bundle), false, true)?;
-
-            // Check molecule (matches JS: this.$__molecule.check())
-            molecule.check(None)?;
+            molecule.sign_checked(Some(bundle), false)?;
         }
 
         Ok(())
@@ -95,8 +92,7 @@ impl MutationCreateToken {
             .as_deref()
             .unwrap_or("")
             .to_string();
-        molecule.sign(Some(bundle), false, true)?;
-        molecule.check(None)?;
+        molecule.sign_checked(Some(bundle), false)?;
 
         Ok(Self::from_molecule(molecule))
     }

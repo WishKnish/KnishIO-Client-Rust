@@ -120,6 +120,9 @@ This document will explain both ways.
    // as the JavaScript SDK's client does; `request_auth_token` requests one explicitly.
    ```
 
+   Signing in returns `KnishIOError::WalletCredential`, and sends nothing, when the ledger names a current
+   wallet for your bundle that your secret does not derive: such a session could not write.
+
    (**Note:** The `secret` parameter can be a salted combination of username + password, a biometric hash, an existing user identifier from an external authentication process, for example)
 
 4. Begin using `client` to trigger commands described below...
@@ -352,6 +355,31 @@ This document will explain both ways.
       Ok(())
   }
   ```
+
+### When a write fails
+
+A one-time key signs one molecule. The clients of one process share a record of every position they
+signed at, and sign nothing else there, whatever happened to the molecule. The record lasts until the
+process ends; changing the endpoint, identity or cell, or logging out, does not clear it.
+`error.recovery_handle()` tells which molecule an error is about:
+
+| Result | Meaning | What to do |
+|---|---|---|
+| `MoleculeNotSent` | signed, but not sent (for example, connection refused) | `client.resubmit(handle)` |
+| `MoleculeRefused` | the validator refused the request (HTTP 400, 401, 403, 404, 413, 429) | `client.resubmit(handle)` |
+| `UnknownOutcome` | it may be recorded, or an earlier molecule blocks this write; the message tells which | `client.resolve_outcome(handle)`, then `client.resubmit(handle)` if it is still unknown |
+| `PositionUsed` | the validator reports a head that signed a decided molecule before; it is probably behind | try again later |
+| a response with `success() == false` | the ledger rejected the molecule | write again; if the head has not moved, that fails, and `client.resubmit(response.recovery_handle())` helps if the reason was temporary |
+
+`resubmit` sends the identical molecule and signs in first if needed. A write that fails without a
+handle signed nothing.
+
+What this does not cover:
+
+- Other processes, and this one after a restart. Store the handle (as safely as a credential) and pass
+  it to `resolve_outcome` or `resubmit` after a restart, and let one process write for an identity.
+- Signatures you make yourself with `Molecule::sign` or the molecule builder, until you submit the
+  molecule through a client. Do not sign a second one from the same source wallet.
 
 ## Advanced Usage: Working with Molecules
 
@@ -617,14 +645,11 @@ These JavaScript SDK features have no Rust equivalent yet:
 - `queryMetaVerified`, `queryEmbeddingStatus` (`QueryEmbeddingStatus`) and `hasQueryField`.
 - The `throughMolecule` path of `queryMeta` (`QueryMetaTypeViaMolecule`): `query_meta` queries through atoms
   or by meta type only.
-- `setSocketUri`.
 
 These exist but do nothing:
 
 - `KnishIOClient::cancel_query` and `cancel_all_queries`: no request registers anything to cancel, so an
   in-flight query always runs to completion.
-- `GraphQLClient::unsubscribe_all` is empty. `KnishIOClient::unsubscribe_all` does stop the client's
-  subscriptions.
 - `StandardResponse::from_legacy_response` always returns a failure.
 
 ## Getting Help

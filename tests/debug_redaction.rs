@@ -2,8 +2,7 @@
 //! messages format these types with `Debug`).
 
 use knishio_client::auth::{AuthData, AuthToken, AuthTokenSnapshot, WalletSnapshot};
-use knishio_client::subscribe::SimpleSubscriptionManager;
-use knishio_client::{Molecule, StorageOptions};
+use knishio_client::{Molecule, StorageOptions, WebSocketManager, WebSocketReconnectConfig};
 
 const SECRET: &str = "SECRET-0f1e2d3c4b5a";
 const PASSPHRASE: &str = "PASSPHRASE-a1b2c3";
@@ -74,7 +73,12 @@ fn auth_types_debug_hide_the_token() {
 
 #[test]
 fn subscription_manager_debug_hides_the_token() {
-    let mut manager = SimpleSubscriptionManager::new();
-    manager.set_auth_token(TOKEN.to_string());
+    let manager = WebSocketManager::new(
+        "wss://localhost/graphql/ws".to_string(),
+        Some(TOKEN.to_string()),
+        "knishio".to_string(),
+        WebSocketReconnectConfig::default(),
+        false,
+    );
     assert_redacted(&format!("{manager:?}"), &[TOKEN]);
 }

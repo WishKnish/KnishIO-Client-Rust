@@ -58,11 +58,7 @@ impl MutationRequestAuthorization {
         if let Some(ref mut molecule) = self.propose_molecule.get_molecule_mut() {
             molecule.init_authorization(params.meta)?;
 
-            // Sign with empty params (matches JS: this.$__molecule.sign({}))
-            molecule.sign(None, false, true)?;
-
-            // Check molecule (matches JS: this.$__molecule.check())
-            molecule.check(None)?;
+            molecule.sign_checked(None, false)?;
         }
 
         Ok(())

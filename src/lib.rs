@@ -74,10 +74,15 @@ pub mod response;
 // Client module
 pub mod client;
 
+// The loopback ledger of `tests/common` names this crate from outside
+#[cfg(test)]
+extern crate self as knishio_client;
+
 // Additional modules
 pub mod auth;
 pub mod meta;
 pub mod policy_meta;
+pub mod recovery;
 pub mod rules;
 pub mod subscribe;
 pub mod token_unit;
@@ -133,6 +138,10 @@ pub use graphql::{
 };
 pub use mutation::{BaseMutation, Mutation};
 pub use query::{BaseQuery, Query};
+pub use recovery::{
+    recovery_digest, LedgerStatus, MoleculeOutcome, RecoveryHandle, RefusedMolecule,
+    UnknownOutcome, UnsentMolecule,
+};
 pub use response::{BaseResponse, Response};
 
 /// Cryptographic operations module

@@ -179,7 +179,7 @@ use std::time::Duration;
 
 // Configure WebSocket
 let socket_config = SocketConfig {
-    socket_uri: "wss://api.knish.io/graphql".to_string(),
+    socket_uri: "wss://api.knish.io/graphql/ws".to_string(),
     app_key: "knishio".to_string(),
     connect_timeout: Some(Duration::from_secs(10)),
     keep_alive_interval: Some(Duration::from_secs(30)),
@@ -188,6 +188,7 @@ let socket_config = SocketConfig {
 };
 
 // Create client with WebSocket support
+// (`wss` uses the client's own TLS settings; the protocol is graphql-transport-ws)
 let mut ws_client = GraphQLClient::with_socket(
     "https://api.knish.io/graphql",
     socket_config,
@@ -204,23 +205,25 @@ ws_client.set_auth_data(
 // Create subscription
 let subscription = create_subscription_request(
     r#"
-    subscription WalletUpdates($bundleHash: String!) {
-        walletStatusUpdated(bundleHash: $bundleHash) {
-            address
-            amount
-            tokenSlug
-            updatedAt
+    subscription WalletUpdates($bundle: String!, $token: String!) {
+        WalletStatus(bundle: $bundle, token: $token) {
+            bundle
+            token
+            admission
+            balance
         }
     }
     "#,
     Some(json!({
-        "bundleHash": "your-bundle-hash"
+        "bundle": "your-bundle-hash",
+        "token": "KNISH"
     })),
     Some("WalletUpdates".to_string()),
 );
 
-// Subscribe with a callback; the call returns Ok(()) when the subscription stream ends
-ws_client.subscribe(subscription, |response| {
+// Subscribe with a callback. The call returns once the validator acknowledged the connection, or
+// with an error when it did not.
+let handle = ws_client.subscribe(subscription, |response| {
     match response.data {
         Some(data) => println!("Wallet update: {}", data),
         None => {
@@ -234,11 +237,59 @@ ws_client.subscribe(subscription, |response| {
 }).await?;
 ```
 
-`GraphQLClient::subscribe` hands out no handle. To stop subscriptions one by one, subscribe
-through `KnishIOClient` (`subscribe_create_molecule`, `subscribe_wallet_status`,
-`subscribe_active_wallet`, `subscribe_active_session`) and stop them with
-`client.unsubscribe(operation_name).await` or `client.unsubscribe_all().await`, or use
-`WebSocketManager::unsubscribe(id).await`.
+All subscriptions of a client and its clones share one socket. Stop one with
+`handle.unsubscribe()` or `ws_client.unsubscribe(&handle.operation_name)`, all of them with
+`ws_client.unsubscribe_all()`, and close the socket with `ws_client.disconnect_socket().await`.
+A lost socket is reopened up to `max_reconnect_attempts` times in a row and resumes its
+subscriptions; a deliberate disconnect is final. A subscription that fails ends with a response
+that carries `errors`.
+
+`KnishIOClient` offers the validator's four feeds on the same socket: `subscribe_create_molecule`,
+`subscribe_wallet_status`, `subscribe_active_wallet` and `subscribe_active_session`. Their callback
+gets a last event with `event.errors()` when the subscription fails.
+
+Credentials and the socket configuration belong to one endpoint: after `set_uri` to another one,
+sign in and call `set_socket_config` again.
+
+### Molecules whose outcome is unknown
+
+A signed molecule is sent once: never retried, never redirected. When it may have been recorded but
+no decision came back (lost connection, timeout, HTTP 5xx, unreadable reply, a validator that
+reports a copy it already holds), the call returns `KnishIOError::UnknownOutcome`. Do not sign a
+replacement: a signature uses up its one-time key, so no client in this process signs another
+molecule at that position.
+
+An HTTP refusal (400, 401, 403, 404, 413, 429) returns `KnishIOError::MoleculeRefused`, and a
+molecule that was signed but could not be sent (for example, connection refused) returns
+`KnishIOError::MoleculeNotSent`, whose `error()` is the cause. The molecule was not executed, but its
+key is used up as well: call `client.resubmit(handle)`; `error.recovery_handle()` returns the handle. Until
+then, writes and logins from the same ContinuID head fail with an `UnknownOutcome` that carries this
+handle. After a rejection the client reads the head again and continues there; if it has not moved,
+the next write fails the same way.
+
+```rust
+use knishio_client::{KnishIOError, LedgerStatus};
+
+match client.create_meta("type", "id", metas, None).await {
+    Err(KnishIOError::UnknownOutcome(outcome)) => {
+        // Serializable: store it as safely as a credential to resolve it after a restart
+        let handle = outcome.handle();
+        match client.resolve_outcome(handle).await?.status {
+            LedgerStatus::Accepted | LedgerStatus::Rejected => { /* decided */ }
+            LedgerStatus::Pending => { /* ask again later */ }
+            // Not a rejection. Sending the identical molecule again is safe:
+            LedgerStatus::Unknown => { client.resubmit(handle).await?; }
+        }
+    }
+    other => { other?; }
+}
+```
+
+`resolve_outcome` needs no session, so a lost first login is resolved the same way: once it is
+accepted, sign in again normally. Until it is resolved, the client starts no login on its own.
+`resubmit` without a valid session signs in for that one request, with a fresh AUTH wallet, and does
+not keep the session. `client.unresolved_molecules()` lists every open attempt,
+including refused and unsent molecules and writes whose future was dropped after they were signed.
 
 ### 3. Retry Policies
 

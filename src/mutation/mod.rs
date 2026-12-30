@@ -8,7 +8,7 @@ use crate::error::Result;
 use crate::graphql::{create_mutation_request, GraphQLClient, GraphQLRequest};
 use crate::query::Query;
 use crate::response::Response;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// Base Mutation trait for all mutation implementations
@@ -40,11 +40,9 @@ pub trait Mutation: Query + Send + Sync {
 
         let response = client.mutate(request).await?;
 
-        // Re-wrap under "data" so the response classes' `data.<Field>` data_keys navigate
-        // correctly (JS keeps the full envelope + Dot.get("data.X"); the prior code unwrapped
-        // response.data, leaving every "data.X" lookup to fail and fall back to the wrapper).
-        let json_data = json!({ "data": response.data });
-        Ok(self.create_response(json_data))
+        Ok(crate::response::respond(response.data, |json| {
+            self.create_response(json)
+        }))
     }
 
     /// Create mutation context for authentication (can be overridden)
@@ -294,8 +292,7 @@ pub mod helpers {
 
         // Initialize value transfer in molecule
         molecule.init_value(recipient_wallet, amount)?;
-        molecule.sign(None, false, true)?;
-        molecule.check(Some(source_wallet))?;
+        molecule.sign_checked(None, true)?;
 
         Ok(MutationTransferTokens::from_molecule(molecule))
     }
@@ -311,8 +308,7 @@ pub mod helpers {
 
         // Initialize wallet creation in molecule
         molecule.init_wallet_creation(wallet, Vec::new())?;
-        molecule.sign(None, false, true)?;
-        molecule.check(None)?;
+        molecule.sign_checked(None, false)?;
 
         Ok(MutationCreateWallet::from_molecule(molecule))
     }
@@ -336,8 +332,7 @@ pub mod helpers {
         // Initialize token creation in molecule
         molecule.init_token_creation(recipient_wallet, amount, meta)?;
         let bundle = recipient_wallet.bundle.as_deref().unwrap_or("").to_string();
-        molecule.sign(Some(bundle), false, true)?;
-        molecule.check(None)?;
+        molecule.sign_checked(Some(bundle), false)?;
 
         Ok(MutationCreateToken::from_molecule(molecule))
     }
@@ -347,6 +342,7 @@ pub mod helpers {
 mod tests {
     use super::*;
     use crate::molecule::Molecule;
+    use serde_json::json;
 
     #[test]
     fn test_base_mutation_creation() {

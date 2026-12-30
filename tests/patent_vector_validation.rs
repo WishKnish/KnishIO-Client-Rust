@@ -573,7 +573,7 @@ mod phase_b_vectors {
             json!({ "data": { "ContinuId": null } })
         } else {
             json!({ "data": { "ProposeMolecule": {
-                "molecularHash": "accepted-hash",
+                "molecularHash": request["variables"]["molecule"]["molecularHash"],
                 "status": "accepted",
                 "reason": null,
                 "payload": "{\"token\":\"stub-jwt\",\"expiresAt\":4102444800,\"pubkey\":null}",

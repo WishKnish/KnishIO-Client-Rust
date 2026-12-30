@@ -12,6 +12,22 @@ use crate::response::{Response, ResponseProposeMolecule};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+/// The document every signed molecule is proposed with
+pub(crate) const PROPOSE_MOLECULE: &str = r#"mutation( $molecule: MoleculeInput! ) {
+          ProposeMolecule( molecule: $molecule ) {
+            molecularHash,
+            height,
+            depth,
+            status,
+            reason,
+            payload,
+            createdAt,
+            receivedAt,
+            processedAt,
+            broadcastedAt,
+          }
+        }"#;
+
 /// Mutation for proposing a molecule to the network
 ///
 /// This is the most critical mutation as it handles all transaction submissions
@@ -83,20 +99,7 @@ impl MutationProposeMolecule {
 impl Query for MutationProposeMolecule {
     /// Get the GraphQL query string (mutation in this case)
     fn get_query(&self) -> &str {
-        r#"mutation( $molecule: MoleculeInput! ) {
-          ProposeMolecule( molecule: $molecule ) {
-            molecularHash,
-            height,
-            depth,
-            status,
-            reason,
-            payload,
-            createdAt,
-            receivedAt,
-            processedAt,
-            broadcastedAt,
-          }
-        }"#
+        PROPOSE_MOLECULE
     }
 
     /// Compile variables for the mutation
@@ -151,10 +154,9 @@ impl Mutation for MutationProposeMolecule {
 
         let response = client.mutate(request).await?;
 
-        // Re-wrap under "data" so the response classes' `data.<Field>` data_keys navigate
-        // correctly (matches JS's full-envelope + Dot.get convention).
-        let json_data = json!({ "data": response.data });
-        Ok(self.create_response(json_data))
+        Ok(crate::response::respond(response.data, |json| {
+            self.create_response(json)
+        }))
     }
 }
 

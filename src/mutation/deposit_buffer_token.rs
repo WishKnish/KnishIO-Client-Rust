@@ -57,15 +57,7 @@ impl MutationDepositBufferToken {
         if let Some(ref mut molecule) = self.propose_molecule.get_molecule_mut() {
             molecule.init_deposit_buffer(params.amount, params.trade_rates)?;
 
-            // Sign with empty params (matches JS: this.$__molecule.sign({}))
-            molecule.sign(None, false, true)?;
-
-            // Check with source wallet (matches JS: this.$__molecule.check(this.$__molecule.sourceWallet))
-            if let Some(ref source_wallet) = molecule.source_wallet {
-                molecule.check(Some(source_wallet))?;
-            } else {
-                molecule.check(None)?;
-            }
+            molecule.sign_checked(None, true)?;
         }
 
         Ok(())

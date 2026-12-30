@@ -1,25 +1,16 @@
 //! Subscription system for real-time KnishIO events
 //!
-//! This module provides WebSocket-based subscriptions for listening to
-//! real-time events from KnishIO nodes, matching the JavaScript SDK functionality exactly.
-//!
-//! The implementation follows JavaScript SDK patterns:
-//! - Simple Subscribe base class
-//! - Specific subscription classes with GraphQL queries
-//! - Basic subscription management with Map-like storage
-//! - Simple unsubscribe functionality
+//! Every subscription of a client travels over one WebSocket (`graphql-transport-ws`) owned by its
+//! [`GraphQLClient`]. The classes here hold the subscription documents of the validator's feeds
+//! and hand each event's field object to a callback, as the JavaScript SDK does.
 
 use crate::error::Result;
-use crate::graphql::GraphQLClient;
+use crate::graphql::{create_subscription_request, GraphQLClient};
 use async_trait::async_trait;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
-// Simple WebSocket implementation
-pub mod simple_websocket;
-pub use simple_websocket::{SimpleSubscriptionManager, SimpleWebSocketClient, SubscriptionHandle};
+pub use crate::graphql::SubscriptionHandle;
 
 // Specific subscription implementations (matching JavaScript)
 pub mod active_session_subscribe;
@@ -56,6 +47,10 @@ pub trait Subscribe {
 }
 
 /// Subscription event data matching JavaScript callback pattern
+///
+/// `data` is the subscribed field's object. When a subscription fails (the validator refused it,
+/// or its socket was lost and could not be reopened) the last event carries
+/// `{ "errors": [{ "message": … }] }` instead: see [`SubscriptionEvent::errors`].
 #[derive(Debug, Clone)]
 pub struct SubscriptionEvent {
     pub operation_name: String,
@@ -68,6 +63,11 @@ impl SubscriptionEvent {
             operation_name,
             data,
         }
+    }
+
+    /// The errors of an event that reports a failure instead of data
+    pub fn errors(&self) -> Option<&Vec<Value>> {
+        self.data.get("errors")?.as_array()
     }
 }
 
@@ -88,18 +88,15 @@ pub enum SubscriptionStatus {
     Error,
 }
 
-/// Simple subscription manager implementation matching JavaScript UrqlClientWrapper
+/// The subscriptions of a [`GraphQLClient`] and its clones, which share one registry
+#[derive(Clone)]
 pub struct SubscriptionManager {
-    subscriptions: Arc<RwLock<HashMap<String, SubscriptionHandle>>>,
     graphql_client: Arc<GraphQLClient>,
 }
 
 impl SubscriptionManager {
     pub fn new(graphql_client: Arc<GraphQLClient>) -> Self {
-        Self {
-            subscriptions: Arc::new(RwLock::new(HashMap::new())),
-            graphql_client,
-        }
+        Self { graphql_client }
     }
 
     /// Create subscription request matching JavaScript createSubscribe() pattern
@@ -111,92 +108,63 @@ impl SubscriptionManager {
         }
     }
 
-    /// Subscribe to GraphQL subscription (JavaScript client.subscribe() pattern)
+    /// Subscribe, and call `closure` with the subscribed field's object of every event, or with
+    /// `{ "errors": […] }` for an event that has errors and no data, such as the last one of a
+    /// subscription that failed. Returns once the validator acknowledged the connection and the
+    /// request left.
+    ///
+    /// # Errors
+    ///
+    /// No socket is configured, encryption is on without the plaintext opt-in, or the socket could
+    /// not be opened.
     pub async fn subscribe<F>(
         &self,
-        _request: SubscribeRequest,
-        _closure: F,
+        request: SubscribeRequest,
+        closure: F,
     ) -> Result<SubscriptionHandle>
     where
         F: Fn(Value) + Send + Sync + 'static,
     {
-        let operation_name = format!("subscription_{}", uuid::Uuid::new_v4());
-
-        // Create unsubscribe function (JavaScript pattern)
-        let subscriptions = self.subscriptions.clone();
-        let op_name = operation_name.clone();
-        let unsubscribe_fn = Box::new(move || {
-            let subscriptions = subscriptions.clone();
-            let op_name = op_name.clone();
-            tokio::spawn(async move {
-                let mut subs = subscriptions.write().await;
-                subs.remove(&op_name);
-            });
-        }) as Box<dyn Fn() + Send + Sync>;
-
-        let handle = SubscriptionHandle::new(operation_name.clone(), unsubscribe_fn);
-
-        // Clone operation_name before the move
-        let op_name_for_final = operation_name.clone();
-
-        // Store subscription (JavaScript Map pattern)
-        {
-            let mut subs = self.subscriptions.write().await;
-            subs.insert(operation_name, handle);
-        }
-
-        // Return handle with unsubscribe (JavaScript return { unsubscribe: ... } pattern)
-        let final_unsubscribe_fn = {
-            let manager = self.clone();
-            let op_name = op_name_for_final.clone();
-            Box::new(move || {
-                let manager = manager.clone();
-                let op_name = op_name.clone();
-                tokio::spawn(async move {
-                    manager.unsubscribe(&op_name).await;
-                });
-            }) as Box<dyn Fn() + Send + Sync>
-        };
-
-        Ok(SubscriptionHandle::new(
-            op_name_for_final,
-            final_unsubscribe_fn,
-        ))
+        let request = create_subscription_request(request.query, Some(request.variables), None);
+        self.graphql_client
+            .subscribe(request, move |response| {
+                let event = match response.data {
+                    Some(Value::Object(fields)) => fields.into_iter().next().map(|(_, v)| v),
+                    _ => None,
+                };
+                match (event.filter(|event| !event.is_null()), response.errors) {
+                    (Some(event), _) => closure(event),
+                    (None, Some(errors)) => closure(json!({ "errors": errors })),
+                    (None, None) => {}
+                }
+            })
+            .await
     }
 
-    /// Unsubscribe from specific subscription (JavaScript pattern)
+    /// End the subscription with this id (a handle's `operation_name`)
     pub async fn unsubscribe(&self, operation_name: &str) {
-        let mut subs = self.subscriptions.write().await;
-        if let Some(subscription) = subs.remove(operation_name) {
-            subscription.unsubscribe();
-        }
+        self.graphql_client.unsubscribe(operation_name);
     }
 
-    /// Unsubscribe from all subscriptions (JavaScript pattern)
+    /// End every subscription; the socket stays open
     pub async fn unsubscribe_all(&self) {
-        let mut subs = self.subscriptions.write().await;
-        for (_, subscription) in subs.drain() {
-            subscription.unsubscribe();
-        }
+        self.graphql_client.unsubscribe_all();
     }
 
-    /// Connect to subscription service (JavaScript client pattern)
+    /// Open the socket and wait for the validator's acknowledgement
     pub async fn connect(&self) -> Result<()> {
-        // Simple connection - JavaScript doesn't have complex connection management
-        Ok(())
+        self.graphql_client.connect_socket().await
     }
 
-    /// Disconnect from subscription service (JavaScript pattern)
+    /// End every subscription and close the socket
     pub async fn disconnect(&self) -> Result<()> {
-        // Unsubscribe all and disconnect (JavaScript socketDisconnect() pattern)
-        self.unsubscribe_all().await;
+        self.graphql_client.disconnect_socket().await;
         Ok(())
     }
 
-    /// Check if connected (JavaScript pattern)
+    /// Whether the socket is open and acknowledged
     pub async fn is_connected(&self) -> bool {
-        // Simple connected state - JavaScript doesn't track complex connection state
-        true
+        self.graphql_client.is_socket_connected()
     }
 
     /// Stop all subscriptions (JavaScript unsubscribeAll() pattern)
@@ -207,31 +175,20 @@ impl SubscriptionManager {
 
     /// Get active subscription count (JavaScript Map.size pattern)
     pub async fn active_count(&self) -> usize {
-        self.subscriptions.read().await.len()
+        self.graphql_client.subscription_ids().len()
     }
 
-    /// List all subscription names (JavaScript Map.keys() pattern)
+    /// List all subscription ids (JavaScript Map.keys() pattern)
     pub async fn list_subscriptions(&self) -> Vec<String> {
-        self.subscriptions.read().await.keys().cloned().collect()
+        self.graphql_client.subscription_ids()
     }
 
     /// Check if subscription exists by ID (JavaScript Map.has() pattern)
     pub async fn get_subscription(&self, id: &str) -> Option<String> {
-        let subs = self.subscriptions.read().await;
-        if subs.contains_key(id) {
-            Some(id.to_string())
-        } else {
-            None
-        }
-    }
-}
-
-impl Clone for SubscriptionManager {
-    fn clone(&self) -> Self {
-        Self {
-            subscriptions: self.subscriptions.clone(),
-            graphql_client: self.graphql_client.clone(),
-        }
+        self.graphql_client
+            .subscription_ids()
+            .into_iter()
+            .find(|active| active == id)
     }
 }
 
@@ -246,15 +203,6 @@ pub struct SubscribeRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn test_subscription_manager_creation() {
-        let client = Arc::new(GraphQLClient::new("ws://localhost:8080"));
-        let manager = SubscriptionManager::new(client);
-
-        assert!(manager.subscriptions.read().await.is_empty());
-    }
 
     #[tokio::test]
     async fn test_create_subscribe_request() {

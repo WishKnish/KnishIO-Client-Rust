@@ -191,6 +191,69 @@ pub trait Response: Send + Sync {
 
     /// Get the original query that generated this response
     fn query(&self) -> Option<&Value>;
+
+    /// The receipt of a molecule the ledger rejected, for `KnishIOClient::resubmit`: a rejection for
+    /// a temporary reason can be retried with the identical molecule only.
+    fn recovery_handle(&self) -> Option<&crate::recovery::RecoveryHandle> {
+        None
+    }
+}
+
+/// Build the response to an executed operation from its reply data. The JSON keeps the `data` level,
+/// which the response classes navigate from (as in JS). A rejected molecule gets its receipt.
+pub(crate) fn respond(
+    data: Option<Value>,
+    create: impl FnOnce(Value) -> Box<dyn Response>,
+) -> Box<dyn Response> {
+    let result = data.as_ref().map(|data| &data["ProposeMolecule"]);
+    let handle = result
+        .filter(|result| result["status"] == "rejected")
+        .and_then(|result| result["molecularHash"].as_str())
+        .and_then(crate::recovery::rejected_molecule);
+    let reply = create(serde_json::json!({ "data": data }));
+    match handle {
+        Some(handle) => Box::new(RejectedResponse { reply, handle }),
+        None => reply,
+    }
+}
+
+/// The reply about a rejected molecule, with its receipt
+struct RejectedResponse {
+    reply: Box<dyn Response>,
+    handle: crate::recovery::RecoveryHandle,
+}
+
+impl Response for RejectedResponse {
+    fn data(&self) -> &Value {
+        self.reply.data()
+    }
+    fn success(&self) -> bool {
+        self.reply.success()
+    }
+    fn error(&self) -> Option<String> {
+        self.reply.error()
+    }
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.reply.get(key)
+    }
+    fn payload(&self) -> Option<&Value> {
+        self.reply.payload()
+    }
+    fn reason(&self) -> Option<String> {
+        self.reply.reason()
+    }
+    fn status(&self) -> Option<String> {
+        self.reply.status()
+    }
+    fn to_json(&self) -> Value {
+        self.reply.to_json()
+    }
+    fn query(&self) -> Option<&Value> {
+        self.reply.query()
+    }
+    fn recovery_handle(&self) -> Option<&crate::recovery::RecoveryHandle> {
+        Some(&self.handle)
+    }
 }
 
 /// Base Response implementation (equivalent to Response.js)

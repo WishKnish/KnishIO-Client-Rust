@@ -9,8 +9,8 @@ use crate::auth::AuthToken;
 use crate::error::{KnishIOError, Result};
 use crate::graphql::{GraphQLClient, SocketConfig};
 use crate::molecule::Molecule;
+use crate::recovery::{lock, MoleculeOutcome, RecoveryHandle};
 use crate::response::Response;
-use crate::subscribe::simple_websocket::SimpleWebSocketClient;
 use crate::subscribe::{
     ActiveSessionSubscribe, ActiveWalletSubscribe, CreateMoleculeSubscribe, Subscribe,
     SubscriptionEvent, SubscriptionHandle, SubscriptionManager, WalletStatusSubscribe,
@@ -20,7 +20,60 @@ use crate::wallet::Wallet;
 use rand;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// What all clones of a client share about one signing identity (bundle).
+#[derive(Default)]
+struct Identity {
+    /// Held by the one write in progress, from its token refresh to the ledger's answer
+    turn: Arc<tokio::sync::Mutex<()>>,
+    state: Mutex<IdentityState>,
+}
+
+#[derive(Default)]
+struct IdentityState {
+    /// The USER wallet at the ContinuID head and the validator that accepted it. Set only by an
+    /// accepted molecule; dispatching the next one clears it, so a lost or cancelled write leaves
+    /// the head to be read from the ledger.
+    head: Option<(String, Wallet)>,
+    /// The latest login, for the clones whose own token expired
+    session: Option<(SessionScope, AuthToken)>,
+}
+
+/// Where a login is valid
+#[derive(PartialEq)]
+struct SessionScope {
+    uri: Option<String>,
+    cell_slug: Option<String>,
+    encrypt: bool,
+}
+
+/// The turn to write for one identity, released on drop
+struct Turn {
+    identity: Arc<Identity>,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Turn {
+    /// The head is unknown from here on
+    fn forget_head(&self) {
+        lock(&self.identity.state).head = None;
+    }
+}
+
+/// Holds the auth-in-process flag up, and restores its value on drop, also when the login is
+/// cancelled.
+struct AuthInProcess {
+    flag: Arc<AtomicBool>,
+    previous: bool,
+}
+
+impl Drop for AuthInProcess {
+    fn drop(&mut self) {
+        self.flag.store(self.previous, Ordering::Release);
+    }
+}
 
 /// Recipient type for request_tokens() method
 ///
@@ -61,6 +114,17 @@ pub struct TransferRecipient {
 /// Provides the primary interface for interacting with KnishIO distributed ledger nodes.
 /// Supports molecule creation, wallet management, GraphQL queries, and real-time subscriptions.
 ///
+/// # Writing from several clones
+///
+/// Clones of one client write one at a time per identity: a write takes its turn, refreshes an
+/// expired token, reads the ContinuID head, signs, sends once and waits for the ledger's answer.
+/// Different identities do not wait for each other. Clients that were created separately do not
+/// share turns: when two of them reach the same head, one signs and the other gets an error. Other
+/// processes share nothing: let one process write for an identity.
+///
+/// Dropping a write's future before the molecule is sent cancels it. Dropping it later leaves a
+/// molecule whose outcome is unknown, listed by `unresolved_molecules`.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -94,7 +158,7 @@ pub struct KnishIOClient {
     /// Map of authentication tokens by context
     auth_token_objects: HashMap<String, AuthToken>,
     /// Flag indicating if authentication is in progress
-    auth_in_process: bool,
+    auth_in_process: Arc<AtomicBool>,
 
     /// Server SDK version for compatibility checks
     server_sdk_version: u32,
@@ -105,20 +169,11 @@ pub struct KnishIOClient {
 
     /// GraphQL client for node communication
     client: Option<GraphQLClient>,
-    /// WebSocket configuration for real-time subscriptions
-    socket_config: Option<SocketConfig>,
-    /// WebSocket client for GraphQL subscriptions
-    #[allow(dead_code)]
-    websocket_client: Option<SimpleWebSocketClient>,
-    /// Subscription manager for handling real-time subscriptions
-    subscription_manager: Option<Arc<SubscriptionManager>>,
 
     /// Last remainder wallet from molecule operations
     remainder_wallet: Option<Wallet>,
-    /// Whether the last molecule mutation sent through `execute_molecule_mutation` was accepted
-    /// (JS `lastMoleculeQuery.response().success()`): `create_molecule` then relays from
-    /// `remainder_wallet` instead of querying the ContinuID head
-    last_molecule_accepted: bool,
+    /// Write turns, ContinuID heads and logins by bundle, shared by all clones
+    identities: Arc<Mutex<HashMap<String, Arc<Identity>>>>,
 
     /// Abort controllers for cancelling in-flight requests
     abort_controllers: Arc<Mutex<HashMap<String, bool>>>,
@@ -147,16 +202,13 @@ impl KnishIOClient {
             secret_storage: None,
             auth_token: None,
             auth_token_objects: HashMap::new(),
-            auth_in_process: false,
+            auth_in_process: Arc::default(),
             server_sdk_version: server_sdk_version.unwrap_or(3),
             encrypt: false,
             logging: logging.unwrap_or(false),
             client: None,
-            socket_config: socket.clone(),
-            websocket_client: None,
-            subscription_manager: None,
             remainder_wallet: None,
-            last_molecule_accepted: false,
+            identities: Arc::default(),
             abort_controllers: Arc::new(Mutex::new(HashMap::new())),
             mlkem_parameter_set: crate::wallet::MlKemParameterSet::default(),
             ots_version: crate::wallet::OtsVersion::V2,
@@ -171,7 +223,7 @@ impl KnishIOClient {
         &mut self,
         uri: impl Into<UriParam>,
         cell_slug: Option<String>,
-        _socket: Option<SocketConfig>,
+        socket: Option<SocketConfig>,
         client: Option<GraphQLClient>,
         server_sdk_version: Option<u32>,
         logging: Option<bool>,
@@ -180,7 +232,8 @@ impl KnishIOClient {
 
         self.logging = logging.unwrap_or(false);
         self.auth_token_objects.clear();
-        self.auth_in_process = false;
+        self.auth_in_process = Arc::default();
+        let previous = self.client.take();
         self.abort_controllers = Arc::new(Mutex::new(HashMap::new()));
 
         if let Err(e) = self.set_uri(uri) {
@@ -199,19 +252,19 @@ impl KnishIOClient {
 
         self.log("info", &format!("KnishIOClient::initialize() - Initializing new Knish.IO client session for SDK version {}...", self.server_sdk_version));
 
-        if let Some(client) = client {
-            self.client = Some(client.clone());
-
-            // Initialize subscription manager with the GraphQL client
-            self.subscription_manager = Some(Arc::new(SubscriptionManager::new(Arc::new(client))));
-        } else {
-            let uri = self.get_random_uri();
-            let new_client = GraphQLClient::new(uri);
-            self.client = Some(new_client.clone());
-            // Initialize subscription manager with the new GraphQL client
-            self.subscription_manager =
-                Some(Arc::new(SubscriptionManager::new(Arc::new(new_client))));
+        let mut transport = client
+            .unwrap_or_else(|| GraphQLClient::new(self.get_current_uri().unwrap_or_default()));
+        // The transport's endpoint is the current one, also when the caller configured it
+        if let Some(index) = self.uris.iter().position(|uri| uri == transport.get_uri()) {
+            self.current_uri_index = index;
         }
+        if let Some(previous) = previous {
+            transport.share_sent(&previous);
+        }
+        if let Some(socket) = socket {
+            transport.set_socket_config(socket);
+        }
+        self.client = Some(transport);
 
         self.server_sdk_version = server_sdk_version.unwrap_or(3);
     }
@@ -309,12 +362,26 @@ impl KnishIOClient {
         }
     }
 
+    /// The transport, for a subscription class
+    fn subscription_client(&self) -> Result<Arc<GraphQLClient>> {
+        self.client
+            .clone()
+            .map(Arc::new)
+            .ok_or(KnishIOError::NoClient)
+    }
+
     /// Get the subscription manager for real-time subscriptions
     pub fn get_subscription_manager(&self) -> Result<Arc<SubscriptionManager>> {
-        self.subscription_manager
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| KnishIOError::custom("Subscription manager not initialized"))
+        Ok(Arc::new(SubscriptionManager::new(
+            self.subscription_client()?,
+        )))
+    }
+
+    /// Set the WebSocket configuration for subscriptions at the current endpoint
+    pub fn set_socket_config(&mut self, config: SocketConfig) {
+        if let Some(client) = self.client.as_mut() {
+            client.set_socket_config(config);
+        }
     }
 
     /// Subscribe to CreateMolecule events (equivalent to subscribeCreateMolecule in JS)
@@ -326,13 +393,7 @@ impl KnishIOClient {
     where
         F: Fn(SubscriptionEvent) + Send + Sync + 'static,
     {
-        let _manager = self.get_subscription_manager()?;
-        let graphql_client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| KnishIOError::custom("GraphQL client not initialized"))?;
-
-        let subscription = CreateMoleculeSubscribe::new(Arc::new(graphql_client.clone()));
+        let subscription = CreateMoleculeSubscribe::new(self.subscription_client()?);
 
         let bundle = bundle.unwrap_or_else(|| self.get_bundle().unwrap_or_default().to_string());
         let variables = json!({
@@ -364,13 +425,7 @@ impl KnishIOClient {
             ));
         }
 
-        let _manager = self.get_subscription_manager()?;
-        let graphql_client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| KnishIOError::custom("GraphQL client not initialized"))?;
-
-        let subscription = WalletStatusSubscribe::new(Arc::new(graphql_client.clone()));
+        let subscription = WalletStatusSubscribe::new(self.subscription_client()?);
 
         let bundle = bundle.unwrap_or_else(|| self.get_bundle().unwrap_or_default().to_string());
         let variables = json!({
@@ -396,13 +451,7 @@ impl KnishIOClient {
     where
         F: Fn(SubscriptionEvent) + Send + Sync + 'static,
     {
-        let _manager = self.get_subscription_manager()?;
-        let graphql_client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| KnishIOError::custom("GraphQL client not initialized"))?;
-
-        let subscription = ActiveWalletSubscribe::new(Arc::new(graphql_client.clone()));
+        let subscription = ActiveWalletSubscribe::new(self.subscription_client()?);
 
         let bundle = bundle.unwrap_or_else(|| self.get_bundle().unwrap_or_default().to_string());
         let variables = json!({
@@ -428,13 +477,7 @@ impl KnishIOClient {
     where
         F: Fn(SubscriptionEvent) + Send + Sync + 'static,
     {
-        let _manager = self.get_subscription_manager()?;
-        let graphql_client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| KnishIOError::custom("GraphQL client not initialized"))?;
-
-        let subscription = ActiveSessionSubscribe::new(Arc::new(graphql_client.clone()));
+        let subscription = ActiveSessionSubscribe::new(self.subscription_client()?);
 
         let variables = json!({
             "metaType": meta_type,
@@ -474,74 +517,58 @@ impl KnishIOClient {
         Ok(T::from(graphql_client))
     }
 
-    /// Connect to WebSocket for subscriptions
+    /// Open the subscription WebSocket and wait for the validator's acknowledgement
     pub async fn connect_subscription_websocket(&self) -> Result<()> {
-        if let Some(manager) = &self.subscription_manager {
-            manager.connect().await
-        } else {
-            Err(KnishIOError::custom("Subscription manager not initialized"))
-        }
+        self.get_subscription_manager()?.connect().await
     }
 
-    /// Disconnect from subscription WebSocket
+    /// End every subscription and close the subscription WebSocket
     pub async fn disconnect_subscription_websocket(&self) -> Result<()> {
-        if let Some(manager) = &self.subscription_manager {
-            manager.disconnect().await
-        } else {
-            Ok(())
-        }
+        self.get_subscription_manager()?.disconnect().await
     }
 
-    /// Check if subscription WebSocket is connected
+    /// Whether the subscription WebSocket is open and acknowledged
     pub async fn is_subscription_websocket_connected(&self) -> bool {
-        match &self.subscription_manager {
-            Some(manager) => manager.is_connected().await,
-            None => false,
-        }
+        self.client
+            .as_ref()
+            .is_some_and(GraphQLClient::is_socket_connected)
     }
 
     /// Stop all active subscriptions
     pub async fn stop_all_subscriptions(&self) -> Result<()> {
-        if let Some(manager) = &self.subscription_manager {
-            manager.stop_all().await
-        } else {
-            Ok(())
-        }
+        self.unsubscribe_all().await;
+        Ok(())
     }
 
     /// Get active subscription count
     pub async fn active_subscription_count(&self) -> usize {
-        match &self.subscription_manager {
-            Some(manager) => manager.active_count().await,
-            None => 0,
-        }
+        self.list_active_subscriptions().await.len()
     }
 
     /// List all active subscription IDs
     pub async fn list_active_subscriptions(&self) -> Vec<String> {
-        match &self.subscription_manager {
-            Some(manager) => manager.list_subscriptions().await,
-            None => Vec::new(),
-        }
+        self.client
+            .as_ref()
+            .map(GraphQLClient::subscription_ids)
+            .unwrap_or_default()
     }
 
     /// Get a specific subscription by ID
     pub async fn get_subscription_by_id(&self, id: &str) -> Option<String> {
-        if let Some(manager) = &self.subscription_manager {
-            manager.get_subscription(id).await
-        } else {
-            None
-        }
+        self.get_subscription_manager()
+            .ok()?
+            .get_subscription(id)
+            .await
     }
 
-    /// Unsubscribe from a specific subscription by operation name (equivalent to unsubscribe in JS)
+    /// Unsubscribe from a specific subscription (equivalent to unsubscribe in JS)
     ///
     /// # Arguments
     ///
-    /// * `operation_name` - The name of the subscription operation to stop
+    /// * `operation_name` - The subscription's id: its handle's `operation_name`
     pub async fn unsubscribe(&self, operation_name: &str) {
-        if let Some(manager) = &self.subscription_manager {
-            manager.unsubscribe(operation_name).await;
+        if let Some(client) = &self.client {
+            client.unsubscribe(operation_name);
         }
     }
 
@@ -549,19 +576,121 @@ impl KnishIOClient {
     ///
     /// This is an alias for `stop_all_subscriptions()` for JS SDK compatibility.
     pub async fn unsubscribe_all(&self) {
-        if let Some(manager) = &self.subscription_manager {
-            manager.unsubscribe_all().await;
+        if let Some(client) = &self.client {
+            client.unsubscribe_all();
         }
     }
 
     /// Reset the client state
     pub fn reset(&mut self) {
+        // Clones read the head from the ledger and sign in again too
+        *lock(&self.identity(self.bundle.as_deref()).state) = IdentityState::default();
         self.secret = None;
         self.bundle = None;
         self.secret_storage = None;
         self.auth_token = None;
         self.remainder_wallet = None;
-        self.last_molecule_accepted = false;
+    }
+
+    /// What the clones share about the identity `bundle`
+    fn identity(&self, bundle: Option<&str>) -> Arc<Identity> {
+        lock(&self.identities)
+            .entry(bundle.unwrap_or_default().to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Wait for the turn to write for the identity `bundle`
+    async fn take_turn(&self, bundle: Option<&str>) -> Turn {
+        let identity = self.identity(bundle);
+        let permit = identity.turn.clone().lock_owned().await;
+        Turn {
+            identity,
+            _permit: permit,
+        }
+    }
+
+    /// Take the turn to write and renew an expired session, before the head is read: the login
+    /// itself moves the head. `require_session` also signs in without a token.
+    async fn begin_write(&mut self, require_session: bool) -> Result<Turn> {
+        let turn = self.take_turn(self.bundle.as_deref()).await;
+        let renew = self.needs_new_session() || (require_session && self.auth_token.is_none());
+        if renew && !self.is_auth_in_progress() && !self.adopt_session(&turn) {
+            self.check_no_login_is_open()?;
+            self.renew_session(&turn).await?;
+        }
+        Ok(turn)
+    }
+
+    /// Whether there was a session that is over: its token expired, the validator refused it, or it
+    /// served one resubmission only
+    fn needs_new_session(&self) -> bool {
+        self.auth_token.as_ref().is_some_and(AuthToken::is_expired)
+            || self
+                .client
+                .as_ref()
+                .is_some_and(GraphQLClient::session_ended)
+    }
+
+    /// Use the login another clone made meanwhile, if there is a valid one
+    fn adopt_session(&mut self, turn: &Turn) -> bool {
+        let scope = self.session_scope(self.encrypt);
+        let own = self.auth_token.as_ref().map(AuthToken::get_token);
+        let shared = lock(&turn.identity.state)
+            .session
+            .as_ref()
+            .filter(|(at, token)| {
+                *at == scope && !token.is_expired() && Some(token.get_token()) != own
+            })
+            .map(|(_, token)| token.clone());
+        let found = shared.is_some();
+        if let Some(token) = shared {
+            self.set_auth_token(token);
+        }
+        found
+    }
+
+    /// Refuse a sign-in the caller did not ask for while an earlier login of this identity has no
+    /// known outcome: the two would compete.
+    fn check_no_login_is_open(&self) -> Result<()> {
+        let open = self
+            .client
+            .as_ref()
+            .zip(self.bundle.as_deref())
+            .and_then(|(client, bundle)| client.sent().login_of(bundle));
+        match open {
+            Some(attempt) => Err(attempt),
+            None => Ok(()),
+        }
+    }
+
+    /// Sign in with the client's secret, or as a guest without one
+    async fn renew_session(&mut self, turn: &Turn) -> Result<()> {
+        self.log("info", "Signing in: no valid access token");
+        let secret = match self.secret.clone() {
+            Some(secret) => Some(secret),
+            None => self.stored_secret().await,
+        };
+        let cell_slug = self.cell_slug.clone();
+        self.sign_in(turn, secret, cell_slug.as_deref(), Some(self.encrypt))
+            .await?;
+        Ok(())
+    }
+
+    fn session_scope(&self, encrypt: bool) -> SessionScope {
+        SessionScope {
+            uri: self.get_uri(),
+            cell_slug: self.cell_slug.clone(),
+            encrypt,
+        }
+    }
+
+    /// Hold the auth-in-process flag up until the guard is dropped
+    fn enter_auth(&self) -> AuthInProcess {
+        AuthInProcess {
+            previous: self.auth_in_process.swap(true, Ordering::AcqRel),
+            flag: self.auth_in_process.clone(),
+        }
     }
 
     /// De-initialize the client session (equivalent to deinitialize in JS)
@@ -576,21 +705,36 @@ impl KnishIOClient {
         self.reset();
     }
 
-    /// Set the URI(s) for the client
+    /// Set the URI(s) for the client. Requests go to the new endpoint from here on.
+    ///
+    /// A token is used only at the endpoint that issued it: a new endpoint needs its own sign-in
+    /// and, for subscriptions, its own `set_socket_config`.
     pub fn set_uri(&mut self, uri: impl Into<UriParam>) -> Result<()> {
         let param: UriParam = uri.into();
         match param {
             UriParam::Single(uri) => self.uris = vec![uri],
             UriParam::Multiple(uris) => self.uris = uris,
         }
+        if self.uris.is_empty() {
+            return Ok(());
+        }
+        self.current_uri_index = rand::random_range(0..self.uris.len());
+        let uri = self.uris[self.current_uri_index].clone();
 
-        // Update the client's URI if it exists
-        if let Some(ref mut _client) = self.client {
-            if !self.uris.is_empty() {
-                // Update client with a random URI from the list
-                let uri = self.get_random_uri();
-                // Note: GraphQL client doesn't have a set_uri method, so we'd need to recreate it
-                // For now, we'll just log the change
+        if let Some(client) = self.client.as_mut() {
+            if client.get_uri() != uri {
+                client.set_uri(uri.as_str());
+                // A token is only valid where it was issued
+                self.auth_token = self
+                    .auth_token_objects
+                    .get(&uri)
+                    .filter(|token| {
+                        !token.get_token().is_empty()
+                            && token.get_wallet().and_then(|w| w.bundle.as_deref())
+                                == self.bundle.as_deref()
+                    })
+                    .cloned();
+                self.propagate_auth_to_transport();
                 self.log("info", &format!("URI updated to: {}", uri));
             }
         }
@@ -774,6 +918,7 @@ impl KnishIOClient {
     /// - ContinuID query fails
     /// - Wallet creation fails
     pub async fn get_source_wallet(&mut self) -> Result<Wallet> {
+        let _turn = self.begin_write(false).await?;
         let secret = self.operation_secret().await?;
         self.source_wallet_with(&secret).await
     }
@@ -781,9 +926,7 @@ impl KnishIOClient {
     /// `get_source_wallet` with the operation's secret already resolved.
     async fn source_wallet_with(&self, secret: &str) -> Result<Wallet> {
         // Query ContinuID for latest wallet
-        let continu_id_result = self.query_continu_id(self.get_bundle(), None).await?;
-
-        let mut source_wallet = if let Some(mut wallet) = continu_id_result {
+        let mut source_wallet = if let Some(mut wallet) = self.signing_head().await? {
             // ContinuID exists, use it as source at the version that derives its address
             self.bind_own_wallet_ots_version(secret, &mut wallet)?;
             wallet
@@ -814,6 +957,38 @@ impl KnishIOClient {
         Ok(source_wallet)
     }
 
+    /// The wallet at the identity's USER ContinuID head, to sign from. `None` only when the ledger
+    /// states that there is none.
+    ///
+    /// # Errors
+    ///
+    /// Any failed read, and `InvalidResponse` for a reply that is not a usable USER head of this
+    /// identity. Nothing may be signed then: the position could be one that was used before.
+    async fn signing_head(&self) -> Result<Option<Wallet>> {
+        use crate::crypto::verify_address_format as is_hash;
+
+        let bundle = self.bundle.as_deref().ok_or(KnishIOError::MissingBundle)?;
+        let head = match self.continu_id(bundle, Some("USER")).await {
+            Ok(Some(head)) => head,
+            Ok(None) => return Ok(None),
+            // While the validator is away, name the molecule that has to be sent first
+            Err(error) => {
+                let unsent = self.client.as_ref().map(GraphQLClient::sent);
+                return Err(unsent
+                    .and_then(|sent| sent.unsent_of(bundle))
+                    .unwrap_or(error));
+            }
+        };
+        let usable = head["bundleHash"] == bundle
+            && head["tokenSlug"] == "USER"
+            && head["position"].as_str().is_some_and(is_hash)
+            && head["address"].as_str().is_some_and(is_hash);
+        if !usable {
+            return Err(KnishIOError::InvalidResponse);
+        }
+        Wallet::from_response_data(head).map(Some)
+    }
+
     /// Create a new Molecule for transaction operations (equivalent to createMolecule in JS)
     ///
     /// This method instantiates a new Molecule with proper source and remainder wallets,
@@ -837,7 +1012,30 @@ impl KnishIOClient {
     /// - No secret is available
     /// - Source wallet determination fails
     /// - Remainder wallet creation fails
+    /// - `UnknownOutcome` or `PositionUsed`: the source position already signed another molecule
+    ///
+    /// The caller signs and sends the molecule itself, outside the write turn that the client's
+    /// own operations hold: do not let another clone write for this identity in between. The client
+    /// learns of the signature only when the molecule is submitted through it: once signed, submit
+    /// it and sign nothing else from the same source.
     pub async fn create_molecule(
+        &mut self,
+        secret: Option<String>,
+        bundle: Option<String>,
+        source_wallet: Option<Wallet>,
+        remainder_wallet: Option<Wallet>,
+    ) -> Result<Molecule> {
+        // A login would move the head away from a given source wallet
+        let _turn = match source_wallet {
+            None => self.begin_write(false).await?,
+            Some(_) => self.take_turn(self.bundle.as_deref()).await,
+        };
+        self.build_molecule(secret, bundle, source_wallet, remainder_wallet)
+            .await
+    }
+
+    /// `create_molecule` within a write turn.
+    async fn build_molecule(
         &mut self,
         secret: Option<String>,
         bundle: Option<String>,
@@ -856,39 +1054,39 @@ impl KnishIOClient {
         };
         let bundle = bundle.or_else(|| self.bundle.clone());
 
-        // The last molecule was accepted and left a USER remainder: it is the ContinuID head
-        let relay = self.last_molecule_accepted
-            && self
-                .remainder_wallet
-                .as_ref()
-                .is_some_and(|w| w.token == "USER");
+        // The last molecule was accepted and left a USER remainder: it is the ContinuID head, unless
+        // another client of this process signed there since
+        let own = crate::crypto::generate_bundle_hash(&secret);
+        let relay = lock(&self.identity(self.bundle.as_deref()).state)
+            .head
+            .as_ref()
+            .filter(|(uri, _)| self.get_uri().as_ref() == Some(uri))
+            .filter(|(_, head)| Self::check_position_is_free(&own, head).is_ok())
+            .map(|(_, head)| head.clone());
 
         // For a non-USER source wallet (V/B isotopes), the current USER ContinuID position, read
         // before the client's remainder wallet is replaced below; the I atom names it as
         // previousPosition. A bundle without a ContinuID gets a fresh position.
         let continuid_position = match &source_wallet {
             Some(source) if source.token != "USER" => {
-                if relay {
-                    self.remainder_wallet
-                        .as_ref()
-                        .and_then(|w| w.position.clone())
-                } else {
-                    match self.query_continu_id(self.get_bundle(), None).await? {
-                        Some(head) => head.position,
-                        None => Some(Wallet::generate_position(64)),
-                    }
+                let head = match &relay {
+                    Some(head) => Some(head.clone()),
+                    None => self.signing_head().await?,
+                };
+                match head {
+                    Some(head) => head.position,
+                    None => Some(Wallet::generate_position(64)),
                 }
             }
             _ => None,
         };
 
         // The source wallet: the given one, else the relayed remainder, else the ContinuID head
-        let source_wallet = match source_wallet
-            .or_else(|| relay.then(|| self.remainder_wallet.clone()).flatten())
-        {
+        let source_wallet = match source_wallet.or(relay) {
             Some(wallet) => wallet,
             None => self.source_wallet_with(&secret).await?,
         };
+        Self::check_position_is_free(&own, &source_wallet)?;
 
         // Create remainder wallet for next transaction
         let remainder = if let Some(wallet) = remainder_wallet {
@@ -927,17 +1125,191 @@ impl KnishIOClient {
         Ok(molecule)
     }
 
-    /// Submit a molecule mutation through `execute_query` and record whether the ledger accepted
-    /// it (JS `createMoleculeMutation` + `executeQuery`), so the next `create_molecule` can relay
-    /// from this molecule's USER remainder.
+    /// Reserve the position of a molecule this client just signed, before anything can go wrong with
+    /// it. `checked` is the result of signing and checking it.
+    fn signed(&self, molecule: &Molecule, checked: Result<()>) -> Result<()> {
+        let client = self.client.as_ref().ok_or(KnishIOError::NoClient)?;
+        let is_signed = molecule
+            .atoms
+            .first()
+            .is_some_and(|atom| atom.ots_fragment.is_some());
+        let handle = if is_signed {
+            let json = molecule.to_json(crate::types::MoleculeJsonOptions::default())?;
+            RecoveryHandle::issue(client.get_uri(), &json)
+        } else {
+            None
+        };
+        let Some(handle) = handle else {
+            return checked;
+        };
+        match checked {
+            Err(KnishIOError::UnknownOutcome(_) | KnishIOError::PositionUsed { .. }) => checked,
+            Ok(()) => {
+                client
+                    .sent()
+                    .signed(&handle, "the operation was not finished");
+                Ok(())
+            }
+            Err(error) => {
+                client.sent().signed(&handle, &error.to_string());
+                Err(crate::recovery::UnsentMolecule::new(handle, error).into())
+            }
+        }
+    }
+
+    /// Refuse to build on a position that already signed a molecule, whatever became of that one: a
+    /// second signature with a one-time key would expose it. The signature itself is guarded again.
+    fn check_position_is_free(bundle: &str, signer: &Wallet) -> Result<()> {
+        let refusal = signer
+            .position
+            .as_deref()
+            .and_then(|position| crate::recovery::used_position(bundle, position));
+        match refusal {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
+    /// Send a signed molecule once and record whether the ledger accepted it, so the next write of
+    /// any clone can relay from this molecule's USER remainder. The caller holds the write turn.
     async fn execute_molecule_mutation<Q: crate::query::Query>(
         &mut self,
         mutation: &Q,
     ) -> Result<Box<dyn Response>> {
-        self.last_molecule_accepted = false;
-        let response = self.execute_query(mutation, None).await?;
-        self.last_molecule_accepted = response.success();
+        let client = self.client.as_ref().ok_or(KnishIOError::NoClient)?;
+        let identity = self.identity(self.bundle.as_deref());
+        lock(&identity.state).head = None;
+
+        let response = mutation.execute(client, None, None).await?;
+        if response.success() {
+            lock(&identity.state).head = self
+                .remainder_wallet
+                .clone()
+                .filter(|wallet| wallet.token == "USER")
+                .map(|wallet| (client.get_uri().to_string(), wallet));
+        }
         Ok(response)
+    }
+
+    /// Ask the validator what became of a molecule whose outcome is unknown.
+    ///
+    /// Works with the handle of a `KnishIOError::UnknownOutcome`, of `unresolved_molecules`, or one
+    /// that was stored earlier, and needs no session: the recovery secret is enough. It is sent
+    /// only over https, to this machine or encrypted; otherwise, and for validators without this
+    /// operation, an existing session asks for the status. Nothing is signed or submitted.
+    ///
+    /// `Accepted` and `Rejected` are final: the next operation reads the ContinuID head again.
+    /// `Pending`: ask again later. `Unknown` decides nothing and is not a rejection.
+    pub async fn resolve_outcome(&self, handle: &RecoveryHandle) -> Result<MoleculeOutcome> {
+        let client = self.client.as_ref().ok_or(KnishIOError::NoClient)?;
+        Ok(client.resolve_outcome(handle).await)
+    }
+
+    /// Send the identical signed molecule of `handle` once more, in the identity's write turn.
+    /// The bytes are the same, so its one-time key signs nothing new.
+    ///
+    /// Without a valid session this first signs in for this one request, with a fresh AUTH wallet
+    /// and never from the ContinuID head, whose key already signed the lost molecule. That session
+    /// is not kept: the next operation signs in as usual. A lost login is sent without a session.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownOutcome` when this attempt got no decision either, also when the validator reports
+    /// that it already holds the molecule, and when an earlier login is unresolved: its error names
+    /// that login, which has to be resolved first. `ConfigurationError` when the client is
+    /// connected to another endpoint than the one the molecule was sent to. When the sign-in
+    /// fails, nothing is submitted: `MissingSecret` without a secret, `WalletCredential` for a
+    /// molecule of another identity.
+    ///
+    /// The validator may have ended a session that looks valid here: this call then returns
+    /// `MoleculeRefused` (HTTP 401) and the next one signs in as above.
+    ///
+    /// Nothing else is signed at the molecule's position, whatever the answer. A rejection leaves the
+    /// receipt in `Response::recovery_handle`.
+    pub async fn resubmit(&mut self, handle: &RecoveryHandle) -> Result<Box<dyn Response>> {
+        let bundle = handle.molecule["bundle"].as_str();
+        let turn = self.take_turn(bundle.or(self.bundle.as_deref())).await;
+        turn.forget_head();
+
+        let client = self.client.as_ref().ok_or(KnishIOError::NoClient)?;
+        client.sent().resend(handle)?;
+        let connected = handle.uri == client.get_uri();
+        let one_time = if connected
+            && !handle.is_login()
+            && !self.is_authenticated()
+            && !self.adopt_session(&turn)
+        {
+            Some(self.one_time_session(&turn, bundle).await?)
+        } else {
+            None
+        };
+
+        let client = one_time
+            .as_ref()
+            .or(self.client.as_ref())
+            .ok_or(KnishIOError::NoClient)?;
+        if one_time.is_some() {
+            // The next operation signs in as usual, also in a client that had no session
+            self.client
+                .as_ref()
+                .ok_or(KnishIOError::NoClient)?
+                .end_session();
+        }
+        let reply = client.resubmit(handle).await?;
+        // The reply of `propose_molecule`, whatever built the molecule
+        let mutation = crate::mutation::MutationProposeMolecule::from_molecule(Molecule::new());
+        Ok(crate::response::respond(reply.data, |json| {
+            crate::query::Query::create_response(&mutation, json)
+        }))
+    }
+
+    /// A transport signed in with a fresh AUTH wallet, for one request about a molecule of
+    /// `bundle`. The session reaches neither this client nor its clones.
+    async fn one_time_session(&self, turn: &Turn, bundle: Option<&str>) -> Result<GraphQLClient> {
+        let secret = self.operation_secret().await?;
+        let own = crate::crypto::generate_bundle_hash(&secret);
+        if bundle.is_some_and(|bundle| bundle != own) {
+            return Err(KnishIOError::WalletCredential);
+        }
+        let mut visitor = self.clone();
+        visitor.bundle = Some(own);
+        visitor.check_no_login_is_open()?;
+        let wallet = visitor.auth_wallet(&secret)?;
+        visitor
+            .propose_profile_authorization(turn, &secret, wallet, Some(self.encrypt))
+            .await?
+            .map_err(|reason| {
+                KnishIOError::custom(format!(
+                    "Signing in to resubmit the molecule was rejected by the ledger. Reason: {reason}"
+                ))
+            })?;
+        visitor.client.ok_or(KnishIOError::NoClient)
+    }
+
+    /// A fresh AUTH wallet at a random position
+    fn auth_wallet(&self, secret: &str) -> Result<Wallet> {
+        Wallet::new_with_ots_version(
+            Some(secret),
+            None,
+            Some("AUTH"),
+            None,
+            None,
+            None,
+            None,
+            Some(self.mlkem_parameter_set),
+            self.ots_version,
+        )
+    }
+
+    /// Molecules this client or a clone sent that the ledger has not decided: those whose outcome
+    /// is unknown, including writes that were cancelled after they were signed, those refused with
+    /// an HTTP error and those that could not be sent. `resolve_outcome` or `resubmit` gets a decision.
+    /// Molecules that another client of this process sent for the same identities are included.
+    pub fn unresolved_molecules(&self) -> Vec<RecoveryHandle> {
+        self.client
+            .as_ref()
+            .map(|client| client.sent().undecided())
+            .unwrap_or_default()
     }
 
     /// Submit a pre-built, pre-signed molecule directly to the ledger.
@@ -959,10 +1331,19 @@ impl KnishIOClient {
     ///
     /// # Errors
     ///
-    /// Returns error if the client is not initialized or the server rejects the molecule
+    /// Returns error if the client is not initialized, `UnknownOutcome` when the molecule was sent
+    /// but no decision came back, `MoleculeRefused` when the validator refused it with an HTTP
+    /// error, and `MoleculeNotSent` when it could not be sent. Its signing position is reserved for
+    /// it from here on.
     pub async fn propose_molecule(&mut self, molecule: Molecule) -> Result<Box<dyn Response>> {
         use crate::mutation::propose_molecule::MutationProposeMolecule;
         use crate::mutation::Mutation;
+
+        // An expired token is not renewed here: the login would move the head this molecule was
+        // signed from
+        let signer = molecule.bundle.as_deref().or(self.bundle.as_deref());
+        let turn = self.take_turn(signer).await;
+        turn.forget_head();
 
         let mutation = MutationProposeMolecule::from_molecule(molecule);
 
@@ -1006,58 +1387,40 @@ impl KnishIOClient {
         // The secret: the client's, or the storage provider's (JS retrieveSecret), never cached
         // on the client (before setting flag — no cleanup needed on this error)
         let secret = self.operation_secret().await?;
+        let turn = self.take_turn(self.bundle.as_deref()).await;
+        let _auth = self.enter_auth();
 
-        // Set authentication in process — must be reset on ALL exit paths below
-        self.auth_in_process = true;
+        // Create AUTH wallet from secret
+        let auth_wallet = self.auth_wallet(&secret)?;
 
-        // Inner block captures Result so we can always reset the flag
-        let result: Result<bool> = async {
-            // Create AUTH wallet from secret
-            let auth_wallet = Wallet::new_with_ots_version(
-                Some(&secret),
-                None,
-                Some("AUTH"),
-                None,
-                None,
-                None,
-                None,
-                Some(self.mlkem_parameter_set),
-                self.ots_version,
-            )?;
+        // The molecule from the AUTH wallet (JS createMolecule({ secret, sourceWallet })): its
+        // USER remainder, the bundle's ContinuID position as the I atom's previousPosition,
+        // the cell slug and the server's atom version
+        let molecule = self
+            .build_molecule(Some(secret), None, Some(auth_wallet), None)
+            .await?;
+        let client = self.client.as_ref().ok_or(KnishIOError::NoClient)?;
 
-            // The molecule from the AUTH wallet (JS createMolecule({ secret, sourceWallet })): its
-            // USER remainder, the bundle's ContinuID position as the I atom's previousPosition,
-            // the cell slug and the server's atom version
-            let molecule = self
-                .create_molecule(Some(secret.clone()), None, Some(auth_wallet), None)
-                .await?;
-            let client = self.client.clone().ok_or(KnishIOError::NoClient)?;
+        // initAuthorization + sign + check (JS fillMolecule({ meta }))
+        let mut mutation = MutationRequestAuthorization::from_molecule(molecule);
+        let checked = mutation.fill_molecule(RequestAuthorizationParams { meta });
+        self.signed(mutation.molecule(), checked)?;
 
-            // initAuthorization + sign + check (JS fillMolecule({ meta }))
-            let mut mutation = MutationRequestAuthorization::from_molecule(molecule);
-            mutation.fill_molecule(RequestAuthorizationParams { meta })?;
+        // Never relayed from (JS resets lastMoleculeQuery after an authorization)
+        turn.forget_head();
+        let response = mutation.execute(client, None, None).await?;
+        let success = response.success();
 
-            let response = mutation.execute(&client, None, None).await?;
-            // Never relayed from (JS resets lastMoleculeQuery after an authorization)
-            self.last_molecule_accepted = false;
-            let success = response.success();
-
-            if success {
-                self.log("info", "Authorization request completed successfully");
-            } else {
-                self.log(
-                    "error",
-                    &format!("Authorization request failed: {:?}", response.reason()),
-                );
-            }
-
-            Ok(success)
+        if success {
+            self.log("info", "Authorization request completed successfully");
+        } else {
+            self.log(
+                "error",
+                &format!("Authorization request failed: {:?}", response.reason()),
+            );
         }
-        .await;
 
-        // Always reset flag, regardless of success or failure
-        self.auth_in_process = false;
-        result
+        Ok(success)
     }
 
     /// Authenticate with the server using credentials (equivalent to authenticate in JS)
@@ -1093,12 +1456,6 @@ impl KnishIOClient {
             .request_auth_token(secret.as_deref(), None, cell_slug.as_deref(), encrypt)
             .await?;
 
-        // Store token for current URI (maintain backward compatibility)
-        if let Some(current_uri) = self.get_current_uri() {
-            self.auth_token_objects
-                .insert(current_uri, auth_token.clone());
-        }
-
         self.log("info", "Authentication successful");
 
         Ok(auth_token)
@@ -1110,16 +1467,11 @@ impl KnishIOClient {
     ///
     /// Result containing the refreshed auth token
     pub async fn refresh_token(&mut self) -> Result<AuthToken> {
-        if let Some(ref current_token) = self.auth_token {
-            if !current_token.is_expired() {
-                // Token is still valid, return it
-                return Ok(current_token.clone());
-            }
+        let turn = self.take_turn(self.bundle.as_deref()).await;
+        if !self.is_authenticated() && !self.adopt_session(&turn) {
+            self.renew_session(&turn).await?;
         }
-
-        // Token is expired or missing, request new authentication
-        let meta = HashMap::new(); // Empty meta for refresh
-        self.authenticate(meta).await
+        self.auth_token.clone().ok_or(KnishIOError::Unauthenticated)
     }
 
     /// Check if the client is currently authenticated (equivalent to isAuthenticated in JS)
@@ -1128,11 +1480,7 @@ impl KnishIOClient {
     ///
     /// True if authenticated with a valid token
     pub fn is_authenticated(&self) -> bool {
-        if let Some(ref token) = self.auth_token {
-            !token.is_expired()
-        } else {
-            false
-        }
+        self.auth_token.is_some() && !self.needs_new_session()
     }
 
     /// Get the current authentication token (equivalent to getAuthToken in JS)
@@ -1168,7 +1516,7 @@ impl KnishIOClient {
         self.auth_token = Some(token.clone());
 
         // Store for current URI
-        if let Some(current_uri) = self.get_current_uri() {
+        if let Some(current_uri) = self.get_uri() {
             self.auth_token_objects.insert(current_uri, token);
         }
 
@@ -1186,26 +1534,19 @@ impl KnishIOClient {
     ///
     /// # Arguments
     ///
-    /// * `meta` - Optional metadata for authentication
+    /// * `_meta` - Metadata for authentication (unused, as in `authenticate`)
     ///
     /// # Returns
     ///
     /// Result ensuring the client is authenticated
     pub async fn ensure_authentication(
         &mut self,
-        meta: Option<HashMap<String, serde_json::Value>>,
+        _meta: Option<HashMap<String, serde_json::Value>>,
     ) -> Result<()> {
-        // Skip if authentication is in progress
-        if self.auth_in_process {
-            return Ok(());
-        }
-
-        // Check if we need to authenticate
+        // A valid token needs no turn, so this does not wait for a write in progress
         if !self.is_authenticated() {
-            self.log("info", "Auto-authenticating for request");
-            self.authenticate(meta.unwrap_or_default()).await?;
+            self.begin_write(true).await?;
         }
-
         Ok(())
     }
 
@@ -1293,7 +1634,7 @@ impl KnishIOClient {
     ///
     /// True if authentication is currently in progress
     pub fn is_auth_in_progress(&self) -> bool {
-        self.auth_in_process
+        self.auth_in_process.load(Ordering::Acquire)
     }
 
     /// Get the current URI being used
@@ -1376,6 +1717,9 @@ impl KnishIOClient {
     ///
     /// Matches TS executeQuery(query, variables) at lines 474-487
     ///
+    /// A document that proposes a signed molecule is sent as it is, in the identity's write turn:
+    /// refreshing the token first would move the head the molecule was signed from.
+    ///
     /// # Parameters
     /// - `query`: The query or mutation to execute
     /// - `variables`: Optional variables for the query
@@ -1387,29 +1731,16 @@ impl KnishIOClient {
         query: &Q,
         variables: Option<serde_json::Value>,
     ) -> Result<Box<dyn Response>> {
-        // Check and refresh authorization token if needed (matches TS lines 476-483)
-        if let Some(ref auth_token) = self.auth_token {
-            if auth_token.is_expired() && !self.auth_in_process {
-                self.log(
-                    "info",
-                    "KnishIOClient::execute_query() - Access token is expired. Getting new one...",
-                );
-
-                // Refresh the token (matches TS line 478)
-                let secret = self.secret.clone();
-                let cell_slug = self.cell_slug.clone();
-                let encrypt = self.encrypt;
-
-                let _new_token = self
-                    .request_auth_token(
-                        secret.as_deref(),
-                        None,
-                        cell_slug.as_deref(),
-                        Some(encrypt),
-                    )
-                    .await?;
-            }
+        let mut turn = None;
+        if crate::graphql::is_proposal(query.get_query()) {
+            let taken = self.take_turn(self.bundle.as_deref()).await;
+            taken.forget_head();
+            turn = Some(taken);
+        } else if self.needs_new_session() {
+            // The query itself needs no turn, only the login does
+            self.begin_write(false).await?;
         }
+        let _turn = turn;
 
         // Execute the query (matches TS line 486)
         let client = self.client.as_ref().ok_or(KnishIOError::NoClient)?;
@@ -1822,36 +2153,32 @@ impl KnishIOClient {
         bundle_hash: Option<&str>,
         token: Option<&str>,
     ) -> Result<Option<Wallet>> {
-        use crate::query::continu_id::QueryContinuId;
-        use crate::query::Query;
-
         let bundle = bundle_hash
             .or(self.bundle.as_deref())
             .ok_or(KnishIOError::MissingBundle)?;
+        self.continu_id(bundle, token)
+            .await?
+            .map(Wallet::from_response_data)
+            .transpose()
+    }
+
+    /// `ContinuId(bundle, token)` as the ledger returned it: the head's object, or `None` for an
+    /// explicit null. A reply without the field is an error, never a missing head.
+    async fn continu_id(&self, bundle: &str, token: Option<&str>) -> Result<Option<Value>> {
+        use crate::query::continu_id::QueryContinuId;
+        use crate::query::Query;
 
         let mut query = QueryContinuId::new(bundle);
         if let Some(token) = token {
             query = query.with_token(token);
         }
 
-        // Execute query through GraphQL client
-        if let Some(ref client) = self.client {
-            let response = query.execute(client, None, None).await?;
-            let response_data = response.data();
-
-            // Extract ContinuID wallet (get_data() navigates data.ContinuId -> the object, or null
-            // for a genesis bundle).
-            if let Some(continuid_data) = response_data.get("ContinuId").or(Some(response_data)) {
-                if continuid_data.is_null() {
-                    return Ok(None);
-                }
-                let wallet = Wallet::from_response_data(continuid_data.clone())?;
-                return Ok(Some(wallet));
-            }
-
-            Ok(None)
-        } else {
-            Err(KnishIOError::NoClient)
+        let client = self.client.as_ref().ok_or(KnishIOError::NoClient)?;
+        let mut reply = query.execute(client, None, None).await?.to_json();
+        match reply["data"].get_mut("ContinuId") {
+            Some(Value::Null) => Ok(None),
+            Some(head) if head.is_object() => Ok(Some(head.take())),
+            _ => Err(KnishIOError::InvalidResponse),
         }
     }
 
@@ -2073,6 +2400,8 @@ impl KnishIOClient {
     pub async fn create_wallet(&mut self, token: &str) -> Result<Box<dyn Response>> {
         use crate::mutation::create_wallet::MutationCreateWallet;
 
+        let _turn = self.begin_write(false).await?;
+
         // Create new wallet (matches JS line 1013-1016)
         let secret = self.operation_secret().await?;
         let new_wallet = Wallet::new_with_ots_version(
@@ -2089,11 +2418,12 @@ impl KnishIOClient {
 
         // Create the molecule from the identity's ContinuID head (matches JS createMoleculeMutation's
         // default createMolecule({}))
-        let molecule = self.create_molecule(Some(secret), None, None, None).await?;
+        let molecule = self.build_molecule(Some(secret), None, None, None).await?;
         let mut mutation = MutationCreateWallet::from_molecule(molecule);
 
         // Fill molecule with wallet (matches JS line 1025)
-        mutation.fill_molecule(&new_wallet)?;
+        let checked = mutation.fill_molecule(&new_wallet);
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1027)
         self.execute_molecule_mutation(&mutation).await
@@ -2135,7 +2465,7 @@ impl KnishIOClient {
         use crate::token_unit::TokenUnit;
 
         // Ensure we have authentication
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         // Get fungibility mode from meta (matches JS line 1436)
         let fungibility = meta_value(&meta, "fungibility").unwrap_or("").to_string();
@@ -2203,17 +2533,18 @@ impl KnishIOClient {
         // The molecule from the identity's ContinuID head (JS createMoleculeMutation's default
         // createMolecule({})): init_token_creation builds the C-atom and the ContinuID I-atom
         // from its source wallet.
-        let molecule = self.create_molecule(Some(secret), None, None, None).await?;
+        let molecule = self.build_molecule(Some(secret), None, None, None).await?;
 
         // Create mutation (matches JS lines 1197-1199)
         let mut mutation = MutationCreateToken::from_molecule(molecule);
 
         // Fill molecule (matches JS lines 1201-1205)
-        mutation.fill_molecule(CreateTokenParams {
+        let checked = mutation.fill_molecule(CreateTokenParams {
             recipient_wallet,
             amount: amount.unwrap_or(0.0),
             meta,
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1207)
         self.execute_molecule_mutation(&mutation).await
@@ -2254,7 +2585,7 @@ impl KnishIOClient {
         use crate::mutation::transfer_tokens::{MutationTransferTokens, TransferTokensParams};
 
         // Ensure we have authentication
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         // Calculate amount & set meta key (matches JS lines 1649-1656)
         if !units.is_empty() {
@@ -2308,7 +2639,7 @@ impl KnishIOClient {
 
         // Build the molecule itself (matches JS lines 1699-1702)
         let molecule = self
-            .create_molecule(
+            .build_molecule(
                 Some(secret),
                 None,
                 Some(source_wallet),
@@ -2320,10 +2651,11 @@ impl KnishIOClient {
         let mut mutation = MutationTransferTokens::from_molecule(molecule);
 
         // Fill molecule (matches JS lines 1711-1714)
-        mutation.fill_molecule(TransferTokensParams {
+        let checked = mutation.fill_molecule(TransferTokensParams {
             recipient_wallet,
             amount: amount.unwrap_or(0.0),
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1716)
         self.execute_molecule_mutation(&mutation).await
@@ -2349,7 +2681,7 @@ impl KnishIOClient {
         use crate::mutation::transfer_tokens::{MultiTransferTokensParams, MutationTransferTokens};
 
         // Ensure we have authentication
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         // Per-recipient amount: units.len() for stackable, else the explicit amount
         let mut amounts: Vec<f64> = Vec::with_capacity(recipients.len());
@@ -2409,7 +2741,7 @@ impl KnishIOClient {
 
         // Build the molecule itself
         let molecule = self
-            .create_molecule(
+            .build_molecule(
                 Some(secret),
                 None,
                 Some(source_wallet),
@@ -2419,10 +2751,11 @@ impl KnishIOClient {
 
         // Create mutation + fill (multi) + execute
         let mut mutation = MutationTransferTokens::from_molecule(molecule);
-        mutation.fill_molecule_multi(MultiTransferTokensParams {
+        let checked = mutation.fill_molecule_multi(MultiTransferTokensParams {
             recipient_wallets,
             amounts,
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         self.execute_molecule_mutation(&mutation).await
     }
@@ -2455,7 +2788,7 @@ impl KnishIOClient {
         use crate::mutation::request_tokens::{MutationRequestTokens, RequestTokensParams};
 
         // Ensure we have authentication
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         // Get token & check fungibility (matches JS lines 1485-1489)
         let token_response = self.query_token(token).await?;
@@ -2549,18 +2882,19 @@ impl KnishIOClient {
 
         // Create the molecule from the identity's ContinuID head (matches JS createMoleculeMutation's
         // default createMolecule({}))
-        let molecule = self.create_molecule(None, None, None, None).await?;
+        let molecule = self.build_molecule(None, None, None, None).await?;
         let mut mutation = MutationRequestTokens::from_molecule(molecule);
 
         // Fill molecule (matches JS lines 1548-1555)
-        mutation.fill_molecule(RequestTokensParams {
+        let checked = mutation.fill_molecule(RequestTokensParams {
             token: token.to_string(),
             amount: amount.unwrap_or(0.0),
             meta_type,
             meta_id,
             meta,
             batch_id: final_batch_id,
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1557)
         self.execute_molecule_mutation(&mutation).await
@@ -2596,7 +2930,7 @@ impl KnishIOClient {
         use crate::mutation::propose_molecule::MutationProposeMolecule;
 
         // Ensure we have authentication
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         // Get a source wallet (matches JS lines 1831-1836)
         let mut source_wallet = if let Some(wallet) = source_wallet {
@@ -2627,7 +2961,7 @@ impl KnishIOClient {
 
         // Create a molecule (matches JS lines 1860-1863)
         let mut molecule = self
-            .create_molecule(
+            .build_molecule(
                 Some(secret),
                 None,
                 Some(source_wallet.clone()),
@@ -2640,11 +2974,8 @@ impl KnishIOClient {
 
         // Sign molecule (matches JS lines 1865-1867: sign({ bundle }) signs compressed)
         let bundle = self.bundle.clone();
-        molecule.sign(bundle, false, true)?;
-
-        // Check molecule (matches JS line 1868). Pass the source wallet so CheckMolecule::isotope_v
-        // also checks the balance: remainder = balance + (-balance) = 0 == sum.
-        molecule.check(Some(&source_wallet))?;
+        let checked = molecule.sign_checked(bundle, true);
+        self.signed(&molecule, checked)?;
 
         // Create & execute a mutation (matches JS lines 1871-1875)
         let mutation = MutationProposeMolecule::from_molecule(molecule);
@@ -2678,7 +3009,7 @@ impl KnishIOClient {
         use crate::mutation::propose_molecule::MutationProposeMolecule;
         use crate::token_unit::TokenUnit;
 
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         if units.is_empty() {
             if amount.unwrap_or(0.0) <= 0.0 {
@@ -2725,7 +3056,7 @@ impl KnishIOClient {
 
         // Signed by the identity's USER wallet at the ContinuID head, like create_token (JS
         // createMolecule({}))
-        let mut molecule = self.create_molecule(Some(secret), None, None, None).await?;
+        let mut molecule = self.build_molecule(Some(secret), None, None, None).await?;
 
         let new_units: Vec<TokenUnit> = units
             .into_iter()
@@ -2734,10 +3065,8 @@ impl KnishIOClient {
         molecule.replenish_token(&credited_wallet, amount.unwrap_or(0.0), new_units)?;
 
         let bundle = self.bundle.clone();
-        molecule.sign(bundle, false, true)?;
-
-        // Pre-submit check (contract 9.7): a molecule our own check refuses is never sent.
-        molecule.check(None)?;
+        let checked = molecule.sign_checked(bundle, false);
+        self.signed(&molecule, checked)?;
 
         let mutation = MutationProposeMolecule::from_molecule(molecule);
         self.execute_molecule_mutation(&mutation).await
@@ -2769,7 +3098,7 @@ impl KnishIOClient {
     ) -> Result<Box<dyn Response>> {
         use crate::mutation::propose_molecule::MutationProposeMolecule;
 
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         let source_wallet = match source_wallet {
             Some(wallet) => wallet,
@@ -2809,7 +3138,7 @@ impl KnishIOClient {
             source_wallet.create_remainder_with_min_ots_version(&secret, self.ots_version)?;
 
         let mut molecule = self
-            .create_molecule(
+            .build_molecule(
                 Some(secret),
                 None,
                 Some(source_wallet.clone()),
@@ -2819,10 +3148,8 @@ impl KnishIOClient {
         molecule.fuse_token(fused_token_unit_ids, &recipient_wallet)?;
 
         let bundle = self.bundle.clone();
-        molecule.sign(bundle, false, true)?;
-
-        // Pre-submit check (contract 9.7). S is the sender, so the V remainder rule applies.
-        molecule.check(Some(&source_wallet))?;
+        let checked = molecule.sign_checked(bundle, true);
+        self.signed(&molecule, checked)?;
 
         let mutation = MutationProposeMolecule::from_molecule(molecule);
         self.execute_molecule_mutation(&mutation).await
@@ -2852,7 +3179,7 @@ impl KnishIOClient {
         };
 
         // Ensure we have authentication
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         self.log(
             "info",
@@ -2874,7 +3201,7 @@ impl KnishIOClient {
         let remainder_wallet =
             source_wallet.create_remainder_with_min_ots_version(&secret, self.ots_version)?;
         let molecule = self
-            .create_molecule(
+            .build_molecule(
                 Some(secret),
                 None,
                 Some(source_wallet),
@@ -2886,10 +3213,11 @@ impl KnishIOClient {
         let mut mutation = MutationDepositBufferToken::from_molecule(molecule);
 
         // Fill molecule (matches TS lines 1854-1859)
-        mutation.fill_molecule(DepositBufferTokenParams {
+        let checked = mutation.fill_molecule(DepositBufferTokenParams {
             amount,
             trade_rates,
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches TS line 1865)
         self.execute_molecule_mutation(&mutation).await
@@ -2922,7 +3250,7 @@ impl KnishIOClient {
         };
 
         // Ensure we have authentication
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         self.log(
             "info",
@@ -2948,7 +3276,7 @@ impl KnishIOClient {
         let remainder_wallet =
             source_wallet.create_remainder_with_min_ots_version(&secret, self.ots_version)?;
         let molecule = self
-            .create_molecule(
+            .build_molecule(
                 Some(secret),
                 None,
                 Some(source_wallet),
@@ -2965,7 +3293,8 @@ impl KnishIOClient {
         let bundle = self.get_bundle().ok_or(KnishIOError::MissingBundle)?;
         recipients.insert(bundle.to_string(), amount);
 
-        mutation.fill_molecule(WithdrawBufferTokenParams { recipients })?;
+        let checked = mutation.fill_molecule(WithdrawBufferTokenParams { recipients });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches TS line 1909)
         self.execute_molecule_mutation(&mutation).await
@@ -3001,6 +3330,23 @@ impl KnishIOClient {
             ),
         );
 
+        // A login would move the head away from a given molecule's source wallet
+        let _turn = match &molecule {
+            None => self.begin_write(false).await?,
+            Some(molecule) => {
+                let turn = self.take_turn(self.bundle.as_deref()).await;
+                if let Some(signer) = &molecule.source_wallet {
+                    Self::check_position_is_free(
+                        self.bundle.as_deref().unwrap_or_default(),
+                        signer,
+                    )?;
+                }
+                // The next write relays from this molecule's remainder, once it is accepted
+                self.remainder_wallet = molecule.remainder_wallet.clone();
+                turn
+            }
+        };
+
         // No batch id given: claim the first shadow wallet of the token (JS claimShadowWallet).
         let batch_id = match batch_id {
             Some(batch_id) => batch_id.to_string(),
@@ -3010,7 +3356,7 @@ impl KnishIOClient {
         // Create or use provided molecule (matches JS line 541: const _molecule = molecule || await this.createMolecule({}))
         let mol = match molecule {
             Some(m) => m,
-            None => self.create_molecule(None, None, None, None).await?,
+            None => self.build_molecule(None, None, None, None).await?,
         };
 
         // Create mutation (matches JS line 543: const mutation = new mutationClass(this.client(), this, _molecule))
@@ -3039,7 +3385,8 @@ impl KnishIOClient {
         )?;
         wallet.batch_id = Some(batch_id);
 
-        mutation.fill_molecule(params, &wallet)?;
+        let checked = mutation.fill_molecule(params, &wallet);
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1587: return await this.executeQuery(query))
         self.execute_molecule_mutation(&mutation).await
@@ -3104,20 +3451,23 @@ impl KnishIOClient {
     ) -> Result<Box<dyn Response>> {
         use crate::mutation::create_rule::{CreateRuleParams, MutationCreateRule};
 
+        let _turn = self.begin_write(false).await?;
+
         // Create the molecule from the identity's ContinuID head (matches JS createRule's
         // createMolecule({ secret }))
-        let molecule = self.create_molecule(None, None, None, None).await?;
+        let molecule = self.build_molecule(None, None, None, None).await?;
 
         // Create mutation (matches JS lines 1228-1235)
         let mut mutation = MutationCreateRule::from_molecule(molecule);
 
         // Fill molecule with rule data (matches JS lines 1237-1242)
-        mutation.fill_molecule(CreateRuleParams {
+        let checked = mutation.fill_molecule(CreateRuleParams {
             meta_type: meta_type.to_string(),
             meta_id: meta_id.to_string(),
             rule,
             policy,
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1244)
         self.execute_molecule_mutation(&mutation).await
@@ -3144,20 +3494,23 @@ impl KnishIOClient {
     ) -> Result<Box<dyn Response>> {
         use crate::mutation::create_meta::{CreateMetaParams, MutationCreateMeta};
 
+        let _turn = self.begin_write(false).await?;
+
         // Create the molecule from the identity's ContinuID head (matches JS createMeta's
         // createMolecule({ secret }))
-        let molecule = self.create_molecule(None, None, None, None).await?;
+        let molecule = self.build_molecule(None, None, None, None).await?;
 
         // Create mutation (matches JS lines 1265-1272)
         let mut mutation = MutationCreateMeta::from_molecule(molecule);
 
         // Fill molecule with metadata (matches JS lines 1276-1281)
-        mutation.fill_molecule(CreateMetaParams {
+        let checked = mutation.fill_molecule(CreateMetaParams {
             meta_type: meta_type.to_string(),
             meta_id: meta_id.to_string(),
             meta,
             policy,
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1283)
         self.execute_molecule_mutation(&mutation).await
@@ -3184,17 +3537,20 @@ impl KnishIOClient {
             CreateIdentifierParams, MutationCreateIdentifier,
         };
 
+        let _turn = self.begin_write(false).await?;
+
         // Create the molecule from the identity's ContinuID head (matches JS createMoleculeMutation's
         // default createMolecule({}))
-        let molecule = self.create_molecule(None, None, None, None).await?;
+        let molecule = self.build_molecule(None, None, None, None).await?;
         let mut mutation = MutationCreateIdentifier::from_molecule(molecule);
 
         // Fill molecule with identifier data (matches JS lines 1306-1310)
-        mutation.fill_molecule(CreateIdentifierParams {
+        let checked = mutation.fill_molecule(CreateIdentifierParams {
             r#type: identifier_type.to_string(),
             contact: contact.to_string(),
             code: code.to_string(),
-        })?;
+        });
+        self.signed(mutation.molecule(), checked)?;
 
         // Execute mutation (matches JS line 1312)
         self.execute_molecule_mutation(&mutation).await
@@ -3338,10 +3694,10 @@ impl KnishIOClient {
         use crate::mutation::propose_molecule::MutationProposeMolecule;
 
         // Ensure we have authentication (matches JS: client must be authenticated)
-        self.ensure_authentication(None).await?;
+        let _turn = self.begin_write(true).await?;
 
         // The molecule from the identity's ContinuID head (JS createMolecule({}))
-        let mut molecule = self.create_molecule(None, None, None, None).await?;
+        let mut molecule = self.build_molecule(None, None, None, None).await?;
 
         // A policy-only R atom signed by the source wallet (JS addPolicyAtom({ metaType, metaId,
         // meta: {}, policy }))
@@ -3353,10 +3709,8 @@ impl KnishIOClient {
 
         // Sign molecule (matches JS lines 1338-1340: sign({ bundle }) signs compressed)
         let bundle = self.bundle.clone();
-        molecule.sign(bundle, false, true)?;
-
-        // Check molecule (matches JS line 1341)
-        molecule.check(None)?;
+        let checked = molecule.sign_checked(bundle, false);
+        self.signed(&molecule, checked)?;
 
         // Create and execute ProposeMolecule mutation (matches JS lines 1344-1348)
         let mutation = MutationProposeMolecule::from_molecule(molecule);
@@ -3378,11 +3732,8 @@ impl KnishIOClient {
         cell_slug: Option<&str>,
         encrypt: Option<bool>,
     ) -> Result<AuthToken> {
-        let previous = self.auth_in_process;
-        self.auth_in_process = true;
-        let result = self.guest_auth_token(cell_slug, encrypt).await;
-        self.auth_in_process = previous;
-        result
+        let _auth = self.enter_auth();
+        self.guest_auth_token(cell_slug, encrypt).await
     }
 
     async fn guest_auth_token(
@@ -3468,8 +3819,7 @@ impl KnishIOClient {
                     AuthToken::create(token_str, expires_at, encrypt_setting, pubkey, wallet);
 
                 // Set in client (matches JS: this.setAuthToken(authToken))
-                self.auth_token = Some(auth_token.clone());
-                self.propagate_auth_to_transport();
+                self.set_auth_token(auth_token.clone());
 
                 Ok(auth_token)
             } else {
@@ -3490,13 +3840,18 @@ impl KnishIOClient {
     ///
     /// A returning user's login is signed from the bundle's ContinuID pointer by the USER wallet
     /// registered there, so validator 0.5.0+ issues a proven token and the user keeps read and
-    /// subscription access to permissioned and private cells. A first login (no pointer), or a
-    /// pointer this secret does not derive, is signed by a fresh AUTH wallet as before. A rejected
-    /// pointer-signed login falls back to the AUTH login once, so one call sends at most two
-    /// authorization molecules (testnet allows 3 auths/min/IP).
+    /// subscription access to permissioned and private cells. A first login (no pointer) is signed
+    /// by a fresh AUTH wallet. A rejected pointer-signed login falls back to the AUTH login once,
+    /// so one call sends at most two authorization molecules (testnet allows 3 auths/min/IP).
     ///
     /// Holds the auth-in-process flag while it runs and restores the caller's value afterwards
     /// (JS `requestProfileAuthToken`).
+    ///
+    /// # Errors
+    ///
+    /// `WalletCredential` when the bundle's pointer is a wallet that this secret does not derive
+    /// under OTS version 1 or 2. Nothing is signed or sent: a login by another wallet would give
+    /// an unproven session that could not write.
     ///
     /// # Parameters
     /// - `secret`: User secret for authentication
@@ -3509,26 +3864,41 @@ impl KnishIOClient {
         secret: &str,
         encrypt: Option<bool>,
     ) -> Result<AuthToken> {
-        let previous = self.auth_in_process;
-        self.auth_in_process = true;
-        let result = self.profile_auth_token(secret, encrypt).await;
-        self.auth_in_process = previous;
-        result
+        let bundle = crate::crypto::generate_bundle_hash(secret);
+        let turn = self.take_turn(Some(&bundle)).await;
+        let _auth = self.enter_auth();
+        self.profile_auth_token(&turn, secret, encrypt).await
     }
 
+    /// `profile_login`, and offer the session to the clones
     async fn profile_auth_token(
         &mut self,
+        turn: &Turn,
+        secret: &str,
+        encrypt: Option<bool>,
+    ) -> Result<AuthToken> {
+        let auth_token = self.profile_login(turn, secret, encrypt).await?;
+        lock(&turn.identity.state).session = Some((
+            self.session_scope(encrypt.unwrap_or(false)),
+            auth_token.clone(),
+        ));
+        Ok(auth_token)
+    }
+
+    async fn profile_login(
+        &mut self,
+        turn: &Turn,
         secret: &str,
         encrypt: Option<bool>,
     ) -> Result<AuthToken> {
         // Set secret and bundle in client
         let bundle = crate::crypto::generate_bundle_hash(secret);
         self.secret = Some(secret.to_string());
-        self.bundle = Some(bundle.clone());
+        self.bundle = Some(bundle);
 
-        let pointer_attempted = match self.continu_id_signing_wallet(secret, &bundle).await? {
+        let pointer_attempted = match self.continu_id_signing_wallet(secret).await? {
             Some(pointer_wallet) => match self
-                .propose_profile_authorization(secret, pointer_wallet, encrypt)
+                .propose_profile_authorization(turn, secret, pointer_wallet, encrypt)
                 .await?
             {
                 Ok(auth_token) => {
@@ -3547,24 +3917,14 @@ impl KnishIOClient {
         };
 
         // Create AUTH wallet from secret
-        let wallet = Wallet::new_with_ots_version(
-            Some(secret),
-            None,
-            Some("AUTH"),
-            None,
-            None,
-            None,
-            None,
-            Some(self.mlkem_parameter_set),
-            self.ots_version,
-        )?;
+        let wallet = self.auth_wallet(secret)?;
 
-        match self.propose_profile_authorization(secret, wallet, encrypt).await? {
+        match self.propose_profile_authorization(turn, secret, wallet, encrypt).await? {
             Ok(auth_token) => {
                 self.log("info", if pointer_attempted {
                     "KnishIOClient::request_profile_auth_token() - Auth token signed by a fresh AUTH wallet (fallback after a rejected pointer-signed login)"
                 } else {
-                    "KnishIOClient::request_profile_auth_token() - Auth token signed by a fresh AUTH wallet (no usable ContinuID pointer)"
+                    "KnishIOClient::request_profile_auth_token() - Auth token signed by a fresh AUTH wallet (no ContinuID pointer)"
                 });
                 Ok(auth_token)
             }
@@ -3577,48 +3937,24 @@ impl KnishIOClient {
 
     /// The USER wallet at the bundle's ContinuID pointer, derived from `secret` with the client's
     /// ML-KEM parameter set at the OTS version that derives the head's address (preferring the
-    /// client version; the client version when the head has no address). `None` when the bundle
-    /// has no pointer (first login), the head is not a USER wallet or has no position, or neither
-    /// OTS version derives the head's address from `secret` at that position. Query and
-    /// transport errors propagate.
-    async fn continu_id_signing_wallet(
-        &self,
-        secret: &str,
-        bundle: &str,
-    ) -> Result<Option<Wallet>> {
-        // Filter on USER: without it the validator falls back to the bundle's newest wallet of
-        // ANY token when the bundle has no ContinuID meta.
-        let Some(head) = self.query_continu_id(Some(bundle), Some("USER")).await? else {
+    /// client version). `None` only when the bundle has no pointer (first login).
+    ///
+    /// # Errors
+    ///
+    /// A failed or unusable read, and `WalletCredential` when neither OTS version derives the
+    /// head's address from `secret`.
+    async fn continu_id_signing_wallet(&self, secret: &str) -> Result<Option<Wallet>> {
+        let Some(mut head) = self.signing_head().await? else {
             return Ok(None);
         };
-        let position = match head.position.as_deref() {
-            Some(position) if head.token == "USER" && !position.is_empty() => position,
-            _ => return Ok(None),
-        };
-
-        let ots_version = match head.address.as_deref().filter(|a| !a.is_empty()) {
-            Some(address) => match crate::wallet::OtsVersion::detect(
-                secret,
-                "USER",
-                position,
-                address,
-                self.ots_version,
-            ) {
-                Some(version) => version,
-                None => {
-                    self.log("warn", "KnishIOClient::request_profile_auth_token() - ContinuID head address is not derived by this secret; signing with a fresh AUTH wallet");
-                    return Ok(None);
-                }
-            },
-            None => self.ots_version,
-        };
+        let ots_version = self.bind_own_wallet_ots_version(secret, &mut head)?;
 
         let wallet = Wallet::new_with_ots_version(
             Some(secret),
             None,
             Some("USER"),
             None,
-            Some(position),
+            head.position.as_deref(),
             None,
             None,
             Some(self.mlkem_parameter_set),
@@ -3633,6 +3969,7 @@ impl KnishIOClient {
     /// propagated to the transport; a rejection returns the ledger's reason as the inner `Err`.
     async fn propose_profile_authorization(
         &mut self,
+        turn: &Turn,
         secret: &str,
         wallet: Wallet,
         encrypt: Option<bool>,
@@ -3645,7 +3982,7 @@ impl KnishIOClient {
         // version. For an AUTH wallet the I atom's previousPosition is the bundle's current
         // ContinuID position; for the pointer's USER wallet it is the consumed pointer.
         let molecule = self
-            .create_molecule(Some(secret.to_string()), None, Some(wallet.clone()), None)
+            .build_molecule(Some(secret.to_string()), None, Some(wallet.clone()), None)
             .await?;
 
         // Create mutation
@@ -3668,18 +4005,19 @@ impl KnishIOClient {
                 auth_meta.push(MetaItem::new("walletPubkey", pk));
             }
 
-            mutation.fill_molecule(
+            let checked = mutation.fill_molecule(
                 crate::mutation::request_authorization::RequestAuthorizationParams {
                     meta: auth_meta,
                 },
-            )?;
+            );
+            self.signed(mutation.molecule(), checked)?;
 
             // Execute mutation (JS calls query.execute directly here, not executeQuery). The
             // login is never the molecule a later create_molecule relays from (JS resets
             // lastMoleculeQuery after a login).
+            turn.forget_head();
             let response =
                 crate::mutation::Mutation::execute(&mutation, client, None, None).await?;
-            self.last_molecule_accepted = false;
 
             // Check if successful
             if response.success() {
@@ -3715,15 +4053,12 @@ impl KnishIOClient {
                 // Create AuthToken (matches JS: AuthToken.create(response.payload(), wallet))
                 let auth_token = AuthToken::create(token_str, expires_at, encrypt, pubkey, wallet);
 
-                // Store in self.auth_token
-                self.auth_token = Some(auth_token.clone());
-
-                // Propagate the JWT, the validator's ML-KEM pubkey and the signing wallet
-                // (AUTH, or the pointer's USER wallet) to the GraphQL client: subsequent
-                // requests need the X-Auth-Token header, and the CipherHash transport needs
-                // the key pair to encrypt requests and decrypt the replies addressed back to
-                // this wallet.
-                self.propagate_auth_to_transport();
+                // Store the token and propagate the JWT, the validator's ML-KEM pubkey and the
+                // signing wallet (AUTH, or the pointer's USER wallet) to the GraphQL client:
+                // subsequent requests need the X-Auth-Token header, and the CipherHash transport
+                // needs the key pair to encrypt requests and decrypt the replies addressed back
+                // to this wallet.
+                self.set_auth_token(auth_token.clone());
 
                 Ok(Ok(auth_token))
             } else {
@@ -3763,8 +4098,37 @@ impl KnishIOClient {
         cell_slug: Option<&str>,
         encrypt: Option<bool>,
     ) -> Result<AuthToken> {
-        use crate::crypto::generate_secret;
+        use crate::crypto::{generate_bundle_hash, generate_secret};
 
+        // Generate a secret from the seed if it has been passed (matches JS line 2124-2127)
+        let secret = match (secret, seed) {
+            (Some(secret), _) => Some(secret.to_string()),
+            (None, Some(seed)) => Some(generate_secret(seed)),
+            (None, None) => self.stored_secret().await,
+        };
+        let bundle = secret.as_deref().map(generate_bundle_hash);
+        let turn = self.take_turn(bundle.as_deref()).await;
+        self.sign_in(&turn, secret, cell_slug, encrypt).await
+    }
+
+    /// The secret the storage provider holds for the client's bundle
+    async fn stored_secret(&self) -> Option<String> {
+        let (storage, bundle) = self.secret_storage.as_ref().zip(self.bundle.as_ref())?;
+        storage
+            .retrieve_secret(bundle, Default::default())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// `request_auth_token` within the write turn of the identity of `secret` (`None`: guest)
+    async fn sign_in(
+        &mut self,
+        turn: &Turn,
+        secret: Option<String>,
+        cell_slug: Option<&str>,
+        encrypt: Option<bool>,
+    ) -> Result<AuthToken> {
         // SDK versions 2 and below do not utilize an authorization token (matches JS line 2118-2122)
         if self.server_sdk_version < 3 {
             self.log("warn", "KnishIOClient::request_auth_token() - Server SDK version does not require an authorization...");
@@ -3773,58 +4137,30 @@ impl KnishIOClient {
             ));
         }
 
-        // Generate a secret from the seed if it has been passed (matches JS line 2124-2127)
-        let mut working_secret = secret.map(|s| s.to_string());
-        if working_secret.is_none() {
-            if let Some(s) = seed {
-                working_secret = Some(generate_secret(s));
-            } else if let (Some(storage), Some(bundle)) = (&self.secret_storage, &self.bundle) {
-                working_secret = storage
-                    .retrieve_secret(bundle, Default::default())
-                    .await
-                    .ok()
-                    .flatten();
-            }
-        }
-
         // Set cell slug if it has been passed (matches JS line 2129-2132)
         if let Some(slug) = cell_slug {
             self.cell_slug = Some(slug.to_string());
         }
 
-        // Auth in process (matches JS line 2135) — must be reset on ALL exit paths below
-        self.auth_in_process = true;
+        // Auth in process (matches JS line 2135)
+        let _auth = self.enter_auth();
 
-        // Inner block captures Result so we can always reset the flag
-        let result: Result<AuthToken> = async {
-            // Dual-path authentication (matches JS line 2140-2152)
-            let auth_token = if let Some(ref sec) = working_secret {
-                // Authorized user - use profile auth
-                self.request_profile_auth_token(sec, encrypt).await?
-            } else {
-                // Guest - use guest auth
-                self.request_guest_auth_token(cell_slug, encrypt).await?
-            };
+        // Dual-path authentication (matches JS line 2140-2152)
+        let auth_token = match secret {
+            // Authorized user - use profile auth
+            Some(secret) => self.profile_auth_token(turn, &secret, encrypt).await?,
+            // Guest - use guest auth
+            None => self.guest_auth_token(cell_slug, encrypt).await?,
+        };
+        self.log(
+            "info",
+            "KnishIOClient::request_auth_token() - Successfully retrieved auth token",
+        );
 
-            // Log success (matches JS line 2155)
-            self.log(
-                "info",
-                &format!(
-                    "KnishIOClient::request_auth_token() - Successfully retrieved auth token {}...",
-                    auth_token.get_token()
-                ),
-            );
+        // Switch encryption mode if it has been changed (matches JS line 2158)
+        self.switch_encryption(encrypt.unwrap_or(false));
 
-            // Switch encryption mode if it has been changed (matches JS line 2158)
-            self.switch_encryption(encrypt.unwrap_or(false));
-
-            Ok(auth_token)
-        }
-        .await;
-
-        // Always reset flag, regardless of success or failure (matches JS line 2161)
-        self.auth_in_process = false;
-        result
+        Ok(auth_token)
     }
 
     /// Switch encryption mode
@@ -3907,16 +4243,13 @@ impl Clone for KnishIOClient {
             bundle: self.bundle.clone(),
             auth_token: self.auth_token.clone(),
             auth_token_objects: self.auth_token_objects.clone(),
-            auth_in_process: self.auth_in_process,
+            auth_in_process: Arc::new(AtomicBool::new(self.is_auth_in_progress())),
             server_sdk_version: self.server_sdk_version,
             encrypt: self.encrypt,
             logging: self.logging,
             client: self.client.clone(),
-            socket_config: self.socket_config.clone(),
-            websocket_client: None, // Don't clone websocket client
-            subscription_manager: self.subscription_manager.clone(),
             remainder_wallet: self.remainder_wallet.clone(),
-            last_molecule_accepted: self.last_molecule_accepted,
+            identities: self.identities.clone(),
             secret_storage: self.secret_storage.clone(),
             abort_controllers: Arc::new(Mutex::new(HashMap::new())), // Create new Arc for clone
             mlkem_parameter_set: self.mlkem_parameter_set,
@@ -3949,6 +4282,9 @@ impl std::fmt::Debug for KnishIOClient {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod signing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4081,14 +4417,14 @@ mod tests {
             json!({ "data": { "Wallet": wallets } })
         } else if verdicts.next().unwrap_or(false) {
             json!({ "data": { "ProposeMolecule": {
-                "molecularHash": "accepted-hash",
+                "molecularHash": request["variables"]["molecule"]["molecularHash"],
                 "status": "accepted",
                 "reason": null,
                 "payload": "{\"token\":\"stub-jwt\",\"expiresAt\":4102444800,\"pubkey\":null}",
             } } })
         } else {
             json!({ "data": { "ProposeMolecule": {
-                "molecularHash": "rejected-hash",
+                "molecularHash": request["variables"]["molecule"]["molecularHash"],
                 "status": "rejected",
                 "reason": "stub rejection",
                 "payload": null,
@@ -4280,57 +4616,52 @@ mod tests {
         Ok(())
     }
 
-    /// No pointer (genesis), a non-USER head, or a head whose address the secret does not
-    /// derive at that position: today's fresh-AUTH login, one molecule, whose I atom names the
-    /// bundle's current ContinuID position (a fresh one when there is none).
+    /// No pointer (genesis): a fresh-AUTH login, one molecule, whose I atom names a fresh
+    /// position as the previous one.
     #[tokio::test]
-    async fn profile_login_without_a_usable_pointer_signs_with_a_fresh_auth_wallet() -> TestResult {
+    async fn profile_login_without_a_pointer_signs_with_a_fresh_auth_wallet() -> TestResult {
         let secret = generate_secret("phase-b-no-pointer-login");
-        let signer = user_wallet_at(&secret, POINTER)?;
-        let heads = [
-            ("null head", Value::Null),
-            (
-                "non-USER head",
-                continu_id_head(&secret, "AUTH", signer.address.clone()),
-            ),
-            (
-                "foreign address",
-                continu_id_head(&secret, "USER", Some("f".repeat(64))),
-            ),
-        ];
-        for (case, head) in heads {
-            let head_position = head["position"].as_str().map(str::to_string);
-            let mut stub = stub_validator(head, vec![true]).await?;
-            let mut client = client_for(&stub);
+        let mut stub = stub_validator(Value::Null, vec![true]).await?;
+        let mut client = client_for(&stub);
 
-            let token = client
+        let token = client
+            .request_profile_auth_token(&secret, Some(false))
+            .await?;
+
+        assert_queried_user_continu_id(&mut stub, &secret, true);
+        let proposals = stub.proposals();
+        assert_eq!(proposals.len(), 1, "exactly one molecule");
+        let atoms = proposals[0]["atoms"]
+            .as_array()
+            .ok_or("proposal has no atoms")?;
+        assert_eq!(atoms[0]["isotope"], "U");
+        assert_eq!(atoms[0]["token"], "AUTH", "signed by a fresh AUTH wallet");
+        let previous = meta_value(atom_with_isotope(atoms, "I")?, "previousPosition")
+            .ok_or("I atom has no previousPosition")?;
+        assert_eq!(previous.len(), 64, "a fresh position");
+        assert_eq!(token.get_wallet().map(|w| w.token.as_str()), Some("AUTH"));
+        Ok(())
+    }
+
+    /// A well-formed USER head that this secret does not derive refuses the login: no molecule is
+    /// built or sent, and there is no AUTH fallback, whichever OTS version the client prefers.
+    #[tokio::test]
+    async fn profile_login_refuses_a_pointer_the_secret_does_not_derive() -> TestResult {
+        let secret = generate_secret("phase-b-foreign-pointer");
+        let head = continu_id_head(&secret, "USER", Some("f".repeat(64)));
+        let mut stub = stub_validator(head, vec![true, true]).await?;
+        for mut client in [client_for(&stub), v1_client_for(&stub)] {
+            let login = client
                 .request_profile_auth_token(&secret, Some(false))
-                .await?;
-
-            assert_queried_user_continu_id(&mut stub, &secret, true);
-            let proposals = stub.proposals();
-            assert_eq!(proposals.len(), 1, "{case}: exactly one molecule");
-            assert_eq!(proposals[0]["atoms"][0]["isotope"], "U", "{case}");
-            assert_eq!(
-                proposals[0]["atoms"][0]["token"], "AUTH",
-                "{case}: signed by a fresh AUTH wallet"
+                .await;
+            assert!(
+                matches!(login, Err(KnishIOError::WalletCredential)),
+                "{login:?}"
             );
-            assert_ne!(proposals[0]["atoms"][0]["position"], POINTER, "{case}");
-            let atoms = proposals[0]["atoms"]
-                .as_array()
-                .ok_or("proposal has no atoms")?;
-            let previous = meta_value(atom_with_isotope(atoms, "I")?, "previousPosition")
-                .ok_or("I atom has no previousPosition")?;
-            match head_position {
-                Some(position) => assert_eq!(previous, position, "{case}"),
-                None => assert_eq!(previous.len(), 64, "{case}: a fresh position"),
-            }
-            assert_eq!(
-                token.get_wallet().map(|w| w.token.as_str()),
-                Some("AUTH"),
-                "{case}"
-            );
+            assert!(client.get_remainder_wallet().is_none(), "nothing is built");
+            assert!(client.get_auth_token().is_none());
         }
+        assert!(stub.proposals().is_empty(), "nothing is sent");
         Ok(())
     }
 
@@ -4424,7 +4755,8 @@ mod tests {
     }
 
     /// A high-level operation whose built molecule fails the SDK's own check (a USER-signed claim
-    /// without its I atom) is refused with AtomsMissing, and no request reaches the ledger.
+    /// without its I atom) is refused with AtomsMissing, and no request reaches the ledger. It was
+    /// not signed either.
     #[tokio::test]
     async fn operation_whose_molecule_fails_the_check_sends_nothing() -> TestResult {
         let secret = generate_secret("phase-b-presubmit-refused");
@@ -4450,6 +4782,7 @@ mod tests {
             "a refused molecule must not be sent: {:?}",
             stub.requests()
         );
+        assert!(client.unresolved_molecules().is_empty());
         Ok(())
     }
 
@@ -5077,18 +5410,23 @@ mod tests {
         assert_last_proposal_signed_from_head(&mut stub, &secret, signer.as_deref(), 1)
     }
 
-    /// Login, the token query (answered from the verdict queue) and the request.
+    /// The token query (answered from the verdict queue) and the request.
     #[tokio::test]
     async fn request_tokens_signs_from_the_continuid_head() -> TestResult {
         let (mut stub, mut client, secret, signer) =
-            signed_op_fixture("signed-request-tokens", vec![true, true, true]).await?;
-        client
-            .request_profile_auth_token(&secret, Some(false))
-            .await?;
+            signed_op_fixture("signed-request-tokens", vec![true, true]).await?;
+        // The stub's head never moves, so a login would use up the only position
+        client.set_auth_token(crate::auth::AuthToken::create(
+            "stub-jwt".to_string(),
+            Some(4_102_444_800),
+            Some(false),
+            None,
+            wallet_at(&secret, "USER", POINTER, crate::wallet::OtsVersion::V1)?,
+        ));
         client
             .request_tokens("TKN", None, Some(10.0), vec![], vec![], None)
             .await?;
-        assert_last_proposal_signed_from_head(&mut stub, &secret, signer.as_deref(), 2)
+        assert_last_proposal_signed_from_head(&mut stub, &secret, signer.as_deref(), 1)
     }
 
     /// `create_remainder_with_min_ots_version` takes the higher of the wallet's OTS version and
@@ -5307,7 +5645,7 @@ mod tests {
             Some(4),
             Some(false),
         );
-        client.set_ots_version(OtsVersion::V1);
+        client.set_ots_version(crate::wallet::OtsVersion::V1);
         client.set_auth_token(crate::auth::AuthToken::create(
             "stub-jwt".to_string(),
             Some(4_102_444_800),
@@ -5363,101 +5701,93 @@ mod tests {
     #[tokio::test]
     async fn client_operations_carry_cell_slug_version_and_compressed_signatures() -> TestResult {
         use crate::token_unit::TokenUnit;
-        let secret = generate_secret("client-ops-cell-version");
-        let (mut stub, mut client) = ops_fixture(&secret, 32).await?;
-        client.set_secret(secret.as_str());
-        let bundle = generate_bundle_hash(&secret);
         let recipient = generate_bundle_hash(&generate_secret("client-ops-recipient"));
-        let token = funded_wallet(&secret, "TKN", &"d".repeat(64), "100")?;
-        let buffer = funded_wallet(&secret, "TKN", &"e".repeat(64), "100")?;
-        let mut stackable = funded_wallet(&secret, "STK", &"c".repeat(64), "3")?;
-        stackable.batch_id = Some("b".repeat(64));
-        stackable.token_units = ["u1", "u2", "u3"]
-            .iter()
-            .map(|id| TokenUnit::new(id.to_string(), id.to_string(), None))
-            .collect();
-
         let mut defects = Vec::new();
-        let mut sent = 0;
-        let mut record =
-            |name: &str, result: crate::error::Result<()>, stub: &mut StubValidator| match result {
-                Ok(()) => {
-                    sent += 1;
-                    defects.extend(ops_molecule_defects(stub, sent, name));
-                }
-                Err(e) => defects.push(format!("{name}: {e}")),
-            };
 
-        let result = client
-            .create_token("NEWTKN", Some(1000.0), vec![], None, vec![])
-            .await
-            .map(drop);
-        record("create_token", result, &mut stub);
-        let result = client
-            .transfer_token(
-                &recipient,
-                "TKN",
-                Some(10.0),
-                vec![],
-                None,
-                Some(token.clone()),
-            )
-            .await
-            .map(drop);
-        record("transfer_token", result, &mut stub);
+        // The stub's head never moves and a key signs once: every operation is one identity's only
+        macro_rules! operate {
+            ($name:literal, |$client:ident, $secret:ident| $call:expr) => {{
+                let $secret = generate_secret(concat!("client-ops-", $name));
+                let (mut stub, mut $client) = ops_fixture(&$secret, 4).await?;
+                $client.set_secret($secret.as_str());
+                match $call.await {
+                    Ok(_) => defects.extend(ops_molecule_defects(&mut stub, 1, $name)),
+                    Err(e) => defects.push(format!("{}: {e}", $name)),
+                }
+            }};
+        }
+        let token = |secret: &str| funded_wallet(secret, "TKN", &"d".repeat(64), "100");
+        let stackable = |secret: &str| {
+            let mut wallet = funded_wallet(secret, "STK", &"c".repeat(64), "3")?;
+            wallet.batch_id = Some("b".repeat(64));
+            wallet.token_units = ["u1", "u2", "u3"]
+                .iter()
+                .map(|id| TokenUnit::new(id.to_string(), id.to_string(), None))
+                .collect();
+            crate::error::Result::Ok(wallet)
+        };
+
+        operate!("create_token", |client, secret| client.create_token(
+            "NEWTKN",
+            Some(1000.0),
+            vec![],
+            None,
+            vec![]
+        ));
+        operate!("transfer_token", |client, secret| client.transfer_token(
+            &recipient,
+            "TKN",
+            Some(10.0),
+            vec![],
+            None,
+            Some(token(&secret)?),
+        ));
         let recipients = vec![super::TransferRecipient {
             bundle_hash: recipient.clone(),
             amount: Some(10.0),
             units: vec![],
             batch_id: None,
         }];
-        let result = client
-            .transfer_tokens("TKN", recipients, Some(token.clone()))
-            .await
-            .map(drop);
-        record("transfer_tokens", result, &mut stub);
-        let result = client
-            .burn_tokens("TKN", Some(5.0), vec![], Some(token.clone()))
-            .await
-            .map(drop);
-        record("burn_tokens", result, &mut stub);
-        let result = client
-            .replenish_token("STK", None, vec!["u4".to_string()], Some(stackable.clone()))
-            .await
-            .map(drop);
-        record("replenish_token", result, &mut stub);
-        let new_unit = TokenUnit::new("n1".to_string(), "n1".to_string(), None);
-        let result = client
-            .fuse_token(
-                &bundle,
-                "STK",
-                new_unit,
-                vec!["u1".to_string(), "u2".to_string()],
-                Some(stackable.clone()),
-            )
-            .await
-            .map(drop);
-        record("fuse_token", result, &mut stub);
-        let result = client
-            .deposit_buffer_token("TKN", 5.0, HashMap::new(), Some(token.clone()))
-            .await
-            .map(drop);
-        record("deposit_buffer_token", result, &mut stub);
-        let result = client
-            .withdraw_buffer_token("TKN", 5.0, Some(buffer.clone()))
-            .await
-            .map(drop);
-        record("withdraw_buffer_token", result, &mut stub);
-        let result = client
-            .create_policy("wallet", "policy-id", PolicyMap::new())
-            .await
-            .map(drop);
-        record("create_policy", result, &mut stub);
-        let result = client
-            .request_profile_auth_token(&secret, Some(false))
-            .await
-            .map(drop);
-        record("request_profile_auth_token", result, &mut stub);
+        operate!("transfer_tokens", |client, secret| client.transfer_tokens(
+            "TKN",
+            recipients,
+            Some(token(&secret)?)
+        ));
+        operate!("burn_tokens", |client, secret| client.burn_tokens(
+            "TKN",
+            Some(5.0),
+            vec![],
+            Some(token(&secret)?)
+        ));
+        operate!("replenish_token", |client, secret| client.replenish_token(
+            "STK",
+            None,
+            vec!["u4".to_string()],
+            Some(stackable(&secret)?)
+        ));
+        operate!("fuse_token", |client, secret| client.fuse_token(
+            &generate_bundle_hash(&secret),
+            "STK",
+            TokenUnit::new("n1".to_string(), "n1".to_string(), None),
+            vec!["u1".to_string(), "u2".to_string()],
+            Some(stackable(&secret)?),
+        ));
+        operate!("deposit_buffer_token", |client, secret| client
+            .deposit_buffer_token(
+                "TKN",
+                5.0,
+                HashMap::new(),
+                Some(token(&secret)?)
+            ));
+        operate!("withdraw_buffer_token", |client, secret| client
+            .withdraw_buffer_token("TKN", 5.0, Some(token(&secret)?)));
+        operate!("create_policy", |client, secret| client.create_policy(
+            "wallet",
+            "policy-id",
+            PolicyMap::new()
+        ));
+        operate!("request_profile_auth_token", |client, secret| client
+            .request_profile_auth_token(&secret, Some(false)));
 
         assert!(defects.is_empty(), "{defects:#?}");
         Ok(())
@@ -5494,32 +5824,32 @@ mod tests {
     }
 
     /// After an accepted molecule the next one is signed by its USER remainder without a
-    /// ContinuID query; after a rejected one the head is queried again (JS lastMoleculeQuery).
+    /// ContinuID query. After a rejected one the head is queried again, and while it has not
+    /// moved nothing is signed: its key signed the rejected molecule.
     #[tokio::test]
     async fn an_accepted_molecule_relays_its_remainder_to_the_next() -> TestResult {
         let meta = || vec![MetaItem::new("k", "v")];
-        for (accepted, queries) in [(true, 1), (false, 2)] {
-            let (mut stub, mut client, _secret, _signer) =
-                signed_op_fixture("relay-remainder", vec![accepted, true]).await?;
-            client.create_meta("relay", "one", meta(), None).await?;
-            let remainder = client
-                .remainder_wallet
-                .clone()
-                .ok_or("no remainder wallet")?;
-            client.create_meta("relay", "two", meta(), None).await?;
+        let (mut stub, mut client, _secret, _signer) =
+            signed_op_fixture("relay-remainder", vec![true, true]).await?;
+        client.create_meta("relay", "one", meta(), None).await?;
+        let remainder = client
+            .remainder_wallet
+            .clone()
+            .ok_or("no remainder wallet")?;
+        client.create_meta("relay", "two", meta(), None).await?;
+        assert_eq!(stub.continu_id_queries().len(), 1);
+        assert_eq!(
+            stub.proposals()[1]["atoms"][0]["position"].as_str(),
+            remainder.position.as_deref()
+        );
 
-            assert_eq!(
-                stub.continu_id_queries().len(),
-                queries,
-                "first molecule accepted: {accepted}"
-            );
-            let second = &stub.proposals()[1]["atoms"][0];
-            assert_eq!(
-                second["position"].as_str() == remainder.position.as_deref(),
-                accepted,
-                "first molecule accepted: {accepted}"
-            );
-        }
+        let (mut stub, mut client, _secret, _signer) =
+            signed_op_fixture("relay-rejected", vec![false, true]).await?;
+        client.create_meta("relay", "one", meta(), None).await?;
+        let next = client.create_meta("relay", "two", meta(), None).await;
+        assert!(matches!(next, Err(KnishIOError::UnknownOutcome(_))));
+        assert_eq!(stub.continu_id_queries().len(), 2);
+        assert_eq!(stub.proposals().len(), 1);
         Ok(())
     }
 
@@ -5556,7 +5886,9 @@ mod tests {
     #[tokio::test]
     async fn request_authorization_builds_its_molecule_with_create_molecule() -> TestResult {
         let secret = generate_secret("request-authorization-create-molecule");
-        let mut stub = stub_validator(continu_id_head(&secret, "USER", None), vec![true]).await?;
+        let address = user_wallet_at(&secret, POINTER)?.address;
+        let mut stub =
+            stub_validator(continu_id_head(&secret, "USER", address), vec![true]).await?;
         let mut client = v1_client_for(&stub);
         client.set_secret(secret.clone());
 
@@ -5573,7 +5905,11 @@ mod tests {
         );
         assert_eq!(proposals[0]["cellSlug"], "public");
         assert_eq!(stub.continu_id_queries().len(), 1, "one ContinuID query");
-        assert!(!client.last_molecule_accepted, "the login is relayed from");
+        let identity = client.identity(client.get_bundle());
+        assert!(
+            crate::recovery::lock(&identity.state).head.is_none(),
+            "the login is relayed from"
+        );
         assert!(client.remainder_wallet.is_some(), "no USER remainder kept");
         Ok(())
     }
@@ -5602,7 +5938,7 @@ mod tests {
             None,
             wallet,
         ));
-        client.auth_in_process = true;
+        let _auth = client.enter_auth();
 
         let _ = client
             .execute_query(&crate::query::balance::QueryBalance::new(), None)
@@ -5630,19 +5966,19 @@ mod tests {
         for in_process in [false, true] {
             let stub = stub_validator(Value::Null, vec![true]).await?;
             let mut client = client_for(&stub);
-            client.auth_in_process = in_process;
+            let _auth = in_process.then(|| client.enter_auth());
             client
                 .request_profile_auth_token(&secret, Some(false))
                 .await?;
-            assert_eq!(client.auth_in_process, in_process, "profile login");
+            assert_eq!(client.is_auth_in_progress(), in_process, "profile login");
 
             let stub = stub_validator(Value::Null, vec![true]).await?;
             let mut client = client_for(&stub);
-            client.auth_in_process = in_process;
+            let _auth = in_process.then(|| client.enter_auth());
             let _ = client
                 .request_guest_auth_token(Some("guest-cell"), Some(false))
                 .await;
-            assert_eq!(client.auth_in_process, in_process, "guest login");
+            assert_eq!(client.is_auth_in_progress(), in_process, "guest login");
         }
         Ok(())
     }

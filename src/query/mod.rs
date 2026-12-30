@@ -38,11 +38,9 @@ pub trait Query: Send + Sync {
 
         let response = client.query(request).await?;
 
-        // Re-wrap under "data" so the response classes' `data.<Field>` data_keys navigate
-        // (matches the mutation path + JS's full-envelope Dot.get convention; get_data() then
-        // returns the inner object and the query methods use response.data() directly).
-        let json_data = json!({ "data": response.data });
-        Ok(self.create_response(json_data))
+        Ok(crate::response::respond(response.data, |json| {
+            self.create_response(json)
+        }))
     }
 }
 
@@ -160,14 +158,15 @@ impl Query for BaseQuery {
         // Execute the query
         match client.query(request).await {
             Ok(response) => {
-                // Re-wrap under "data" so `data.<Field>` data_keys navigate (mutation-path parity).
-                let json_data = json!({ "data": response.data });
-                let response_obj = query.create_response_raw(json_data);
+                let response_obj =
+                    crate::response::respond(response.data, |json| query.create_response_raw(json));
 
                 // Note: In Rust, we can't mutate self in an async trait method
                 // The response is returned directly instead of being stored
                 Ok(response_obj)
             }
+            // Not a cancelled query, whatever its message says: the molecule may be recorded
+            Err(e @ KnishIOError::UnknownOutcome(_)) => Err(e),
             Err(e) => {
                 // Handle cancellation specifically
                 if e.to_string().contains("cancelled") || e.to_string().contains("abort") {

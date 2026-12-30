@@ -69,11 +69,7 @@ impl MutationClaimShadowWallet {
             // Initialize shadow wallet claim for the given wallet
             molecule.init_shadow_wallet_claim(wallet)?;
 
-            // Sign with empty params (matches JS: this.$__molecule.sign({}))
-            molecule.sign(None, false, true)?;
-
-            // Check molecule (matches JS: this.$__molecule.check())
-            molecule.check(None)?;
+            molecule.sign_checked(None, false)?;
         }
 
         Ok(())

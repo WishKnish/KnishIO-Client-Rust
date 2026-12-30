@@ -210,6 +210,33 @@ pub enum KnishIOError {
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
 
+    /// A signed molecule was sent and the ledger's decision on it is not known. It may be
+    /// recorded: resolve it with `KnishIOClient::resolve_outcome` or send the identical molecule
+    /// with `KnishIOClient::resubmit`, and never sign a replacement.
+    #[error("{0}")]
+    UnknownOutcome(Box<crate::recovery::UnknownOutcome>),
+
+    /// A client of this process signed another molecule at this position before, and that one is
+    /// decided. A one-time key signs one molecule, so nothing was signed now. A validator that
+    /// reports the position as the head is behind, or another one than before.
+    #[error("Position {position} already signed molecule {molecular_hash}: this process signs nothing else there")]
+    PositionUsed {
+        /// The one-time signing position
+        position: String,
+        /// The molecule it signed
+        molecular_hash: String,
+    },
+
+    /// The validator refused a signed molecule without executing it (HTTP 400, 401, 403, 404, 413
+    /// or 429). Send the identical molecule again with `KnishIOClient::resubmit`.
+    #[error("{0}")]
+    MoleculeRefused(Box<crate::recovery::RefusedMolecule>),
+
+    /// A molecule was signed but could not be sent; the ledger has not seen it. `error()` of the
+    /// value is the cause. Send the identical molecule with `KnishIOClient::resubmit`.
+    #[error("{0}")]
+    MoleculeNotSent(Box<crate::recovery::UnsentMolecule>),
+
     /// Custom error with message
     #[error("{0}")]
     Custom(String),
@@ -222,6 +249,25 @@ impl KnishIOError {
     /// Create a custom error with a message
     pub fn custom<S: Into<String>>(msg: S) -> Self {
         KnishIOError::Custom(msg.into())
+    }
+
+    /// The receipt of the signed molecule this error is about, to resolve or resubmit it
+    pub fn recovery_handle(&self) -> Option<&crate::recovery::RecoveryHandle> {
+        match self {
+            KnishIOError::UnknownOutcome(outcome) => Some(outcome.handle()),
+            KnishIOError::MoleculeRefused(refused) => Some(refused.handle()),
+            KnishIOError::MoleculeNotSent(unsent) => Some(unsent.handle()),
+            _ => None,
+        }
+    }
+
+    /// The text of an HTTP refusal or another error without a type of its own
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            KnishIOError::Custom(message) => Some(message),
+            KnishIOError::MoleculeRefused(refused) => Some(refused.reason()),
+            _ => None,
+        }
     }
 
     /// Create a network error from a reqwest error
@@ -306,6 +352,24 @@ impl KnishIOError {
 }
 
 // Implement From traits for easier error conversion
+impl From<crate::recovery::UnknownOutcome> for KnishIOError {
+    fn from(outcome: crate::recovery::UnknownOutcome) -> Self {
+        KnishIOError::UnknownOutcome(Box::new(outcome))
+    }
+}
+
+impl From<crate::recovery::UnsentMolecule> for KnishIOError {
+    fn from(unsent: crate::recovery::UnsentMolecule) -> Self {
+        KnishIOError::MoleculeNotSent(Box::new(unsent))
+    }
+}
+
+impl From<crate::recovery::RefusedMolecule> for KnishIOError {
+    fn from(refused: crate::recovery::RefusedMolecule) -> Self {
+        KnishIOError::MoleculeRefused(Box::new(refused))
+    }
+}
+
 impl From<reqwest::Error> for KnishIOError {
     fn from(error: reqwest::Error) -> Self {
         KnishIOError::Network(error.to_string())

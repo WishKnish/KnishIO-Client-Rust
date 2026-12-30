@@ -68,19 +68,7 @@ impl MutationTransferTokens {
         if let Some(ref mut molecule) = self.propose_molecule.get_molecule_mut() {
             molecule.init_value(&params.recipient_wallet, params.amount)?;
 
-            // Sign with empty params (matches JS: this.$__molecule.sign({}))
-            molecule.sign(
-                None,  // empty bundle for sign({})
-                false, // anonymous = false
-                true,  // compressed = true
-            )?;
-
-            // Check with source wallet (matches JS: this.$__molecule.check(this.$__molecule.sourceWallet))
-            if let Some(ref source_wallet) = molecule.source_wallet {
-                molecule.check(Some(source_wallet))?;
-            } else {
-                molecule.check(None)?;
-            }
+            molecule.sign_checked(None, true)?;
         }
 
         Ok(())
@@ -94,17 +82,7 @@ impl MutationTransferTokens {
         if let Some(ref mut molecule) = self.propose_molecule.get_molecule_mut() {
             molecule.init_values(&params.recipient_wallets, &params.amounts)?;
 
-            molecule.sign(
-                None,  // empty bundle for sign({})
-                false, // anonymous = false
-                true,  // compressed = true
-            )?;
-
-            if let Some(ref source_wallet) = molecule.source_wallet {
-                molecule.check(Some(source_wallet))?;
-            } else {
-                molecule.check(None)?;
-            }
+            molecule.sign_checked(None, true)?;
         }
 
         Ok(())

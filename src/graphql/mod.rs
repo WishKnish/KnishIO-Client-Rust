@@ -23,15 +23,15 @@
 //! - WebSocket subscription handling
 
 use crate::error::{KnishIOError, Result};
-use futures_util::{SinkExt, StreamExt};
+use crate::recovery::{lock, LedgerStatus, MoleculeOutcome, RecoveryHandle, SentMolecules};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, RwLock};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 // Sub-modules for advanced functionality
 mod connection_pool;
@@ -46,7 +46,8 @@ pub use retry_policy::{
     execute_with_retry, RetryCondition, RetryExecutor, RetryPolicy, RetryStrategy,
 };
 pub use websocket::{
-    ConnectionState, ReconnectConfig as WebSocketReconnectConfig, WebSocketManager,
+    ConnectionState, ReconnectConfig as WebSocketReconnectConfig, SubscriptionHandle,
+    WebSocketManager,
 };
 
 /// The post-quantum `CipherHash` wrapper query. The validator intercepts this
@@ -54,6 +55,15 @@ pub use websocket::{
 /// encrypted response in `{ data: { CipherHash: { hash } } }`. Byte-identical to
 /// the string the other seven SDKs send.
 const CIPHER_HASH_QUERY: &str = "query ( $Hash: String! ) { CipherHash ( Hash: $Hash ) { hash } }";
+
+/// Asks the validator to finish a molecule it already admitted, and for its status.
+const RECOVER_QUERY: &str = "mutation($molecularHash:String!,$recoverySecret:String!){RecoverMolecule(molecularHash:$molecularHash,recoverySecret:$recoverySecret){molecularHash status reason}}";
+/// The status of a molecule, for the session that may see it.
+const STATUS_QUERY: &str =
+    "query($hash:String!){moleculeStatus(hash:$hash){molecularHash status reason}}";
+/// How the validator's reason starts when it already holds a copy of the molecule. That copy may
+/// be accepted or still pending, so the reply decides nothing.
+const DUPLICATE_REASON: &str = "Molecule with this hash already exists";
 
 /// Refusal when the validator's ML-KEM key does not hash to the pinned fingerprint.
 const KEY_MISMATCH: &str = "Validator ML-KEM key does not match the pinned fingerprint";
@@ -128,6 +138,70 @@ fn parse_operation(query: &str) -> (String, String) {
     (op_type, name)
 }
 
+/// Whether a GraphQL document proposes a molecule.
+pub(crate) fn is_proposal(document: &str) -> bool {
+    parse_operation(document) == ("mutation".to_string(), "ProposeMolecule".to_string())
+}
+
+/// Whether a recovery secret may be sent to `uri` without the CipherHash envelope: TLS, or this
+/// machine.
+fn is_protected(uri: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(uri) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    url.scheme() == "https"
+        || host == "localhost"
+        || address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Header names and values as reqwest needs them.
+fn parse_headers(headers: &HashMap<String, String>) -> Result<HeaderMap> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let name = name
+                .parse::<HeaderName>()
+                .map_err(|_| KnishIOError::custom(format!("Invalid header name: {name}")))?;
+            let value = value
+                .parse::<HeaderValue>()
+                .map_err(|_| KnishIOError::custom(format!("Invalid value for header {name}")))?;
+            Ok((name, value))
+        })
+        .collect()
+}
+
+/// How far a request got before it failed.
+enum SendError {
+    /// Nothing reached the server
+    NotSent(KnishIOError),
+    /// The server refused the request without executing it
+    Refused(KnishIOError),
+    /// The request may have been executed
+    Uncertain(KnishIOError),
+}
+
+impl From<SendError> for KnishIOError {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::NotSent(e) | SendError::Refused(e) | SendError::Uncertain(e) => e,
+        }
+    }
+}
+
+/// Where and how one GraphQL payload is posted.
+struct Route<'a> {
+    uri: &'a str,
+    token: Option<&'a str>,
+    /// Wrap the payload in the CipherHash envelope
+    encrypt: bool,
+    timeout: Option<Duration>,
+    headers: HeaderMap,
+}
+
 /// GraphQL request structure
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphQLRequest {
@@ -162,7 +236,8 @@ pub struct GraphQLResponse {
 /// GraphQL error structure
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GraphQLError {
-    /// Error message
+    /// Error message. An entry without one must not make the rest of the reply unreadable.
+    #[serde(default)]
     pub message: String,
     /// Error locations in the query
     pub locations: Option<Vec<ErrorLocation>>,
@@ -240,18 +315,13 @@ pub struct ClientConfig {
     pub allow_plaintext_subscriptions: bool,
 }
 
-/// Subscription handle for managing active subscriptions
-#[derive(Debug)]
-pub struct SubscriptionHandle {
-    /// Unique subscription ID
-    pub id: String,
-    /// Channel for sending stop signals
-    pub stop_sender: mpsc::UnboundedSender<()>,
-    /// Operation name for debugging
-    pub operation_name: Option<String>,
-}
+/// The subscription sockets of a client, one per socket URI and signed-in identity
+type Sockets = Arc<Mutex<HashMap<(String, String), WebSocketManager>>>;
 
 /// Main GraphQL client wrapper (equivalent to UrqlClientWrapper)
+///
+/// Clones share the connection pool, the subscription sockets and the record of molecules whose
+/// outcome is unknown. Credentials belong to one clone and one endpoint.
 #[derive(Clone)]
 pub struct GraphQLClient {
     /// Server URI for GraphQL operations
@@ -260,6 +330,8 @@ pub struct GraphQLClient {
     socket_config: Option<SocketConfig>,
     /// Current authentication token
     auth_token: Option<String>,
+    /// The validator no longer accepts this session. Shared by the clones that use it.
+    session_ended: Arc<AtomicBool>,
     /// The validator's advertised ML-KEM public key (the CipherHash encryption
     /// target), learned at auth.
     pubkey: Option<String>,
@@ -274,13 +346,18 @@ pub struct GraphQLClient {
     wallet: Option<crate::wallet::Wallet>,
     /// Whether to encrypt communications
     encrypt: bool,
-    /// HTTP client with connection pooling
-    http_client: Arc<Client>,
+    /// HTTP client with connection pooling. It never follows a redirect, so tokens, recovery
+    /// secrets and signing heads stay with the configured server.
+    http_client: Client,
+    /// Headers sent with every request
+    default_headers: HeaderMap,
+    /// Molecules that were sent and whose outcome is unknown
+    sent: SentMolecules,
     /// Retry configuration
     #[allow(dead_code)]
     retry_config: RetryConfig,
-    /// Active subscription handles
-    subscriptions: Arc<RwLock<HashMap<String, SubscriptionHandle>>>,
+    /// Subscription sockets
+    sockets: Sockets,
     /// Request timeout
     #[allow(dead_code)]
     request_timeout: Duration,
@@ -342,22 +419,20 @@ impl GraphQLClient {
         client_config: ClientConfig,
         retry_config: RetryConfig,
     ) -> Self {
-        let mut builder = Client::builder()
+        let http_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(client_config.request_timeout)
             .connect_timeout(client_config.connect_timeout)
             .pool_idle_timeout(client_config.keep_alive_timeout)
             .pool_max_idle_per_host(client_config.max_connections)
             .tcp_keepalive(client_config.tcp_keepalive)
-            .user_agent(format!("KnishIO-Rust-SDK/{}", env!("CARGO_PKG_VERSION")));
-
-        if client_config.insecure_tls {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let http_client = builder.build().unwrap_or_else(|e| {
-            eprintln!("CRITICAL: Failed to create HTTP client: {}", e);
-            Client::new()
-        });
+            .user_agent(format!("KnishIO-Rust-SDK/{}", env!("CARGO_PKG_VERSION")))
+            .danger_accept_invalid_certs(client_config.insecure_tls)
+            .build()
+            .unwrap_or_else(|e| {
+                eprintln!("CRITICAL: Failed to create HTTP client: {}", e);
+                Client::new()
+            });
 
         let validator_key_fingerprint = client_config
             .validator_key_fingerprint
@@ -367,15 +442,18 @@ impl GraphQLClient {
             server_uri: server_uri.into(),
             socket_config: None,
             auth_token: None,
+            session_ended: Arc::default(),
             pubkey: None,
             validator_key_fingerprint,
             key_refusal: None,
             allow_plaintext_subscriptions: client_config.allow_plaintext_subscriptions,
             wallet: None,
             encrypt: false,
-            http_client: Arc::new(http_client),
+            http_client,
+            default_headers: HeaderMap::new(),
+            sent: SentMolecules::default(),
             retry_config,
-            subscriptions: Arc::new(RwLock::new(HashMap::new())),
+            sockets: Sockets::default(),
             request_timeout: client_config.request_timeout,
             debug: false,
         }
@@ -407,7 +485,14 @@ impl GraphQLClient {
         wallet: Option<crate::wallet::Wallet>,
     ) {
         self.auth_token = Some(token);
+        self.session_ended = Arc::default();
         self.wallet = wallet;
+        // An open subscription socket reconnects with the new token
+        if let Some(key) = self.socket_key() {
+            if let Some(socket) = lock(&self.sockets).get(&key) {
+                socket.set_auth_token(self.auth_token.clone());
+            }
+        }
         match self.check_validator_key(pubkey.as_deref()) {
             Ok(()) => {
                 self.pubkey = pubkey;
@@ -450,9 +535,62 @@ impl GraphQLClient {
         self.allow_plaintext_subscriptions = allow;
     }
 
+    /// Forget the token, the validator's key and the wallet of the session
+    pub fn clear_auth_data(&mut self) {
+        self.auth_token = None;
+        self.session_ended = Arc::default();
+        self.pubkey = None;
+        self.key_refusal = None;
+        self.wallet = None;
+    }
+
+    /// Whether this session has to be replaced before its token expires
+    pub(crate) fn session_ended(&self) -> bool {
+        self.session_ended.load(Ordering::Acquire)
+    }
+
+    /// Have the next operation that signs in replace this session
+    pub(crate) fn end_session(&self) {
+        self.session_ended.store(true, Ordering::Release);
+    }
+
     /// Set server URI
+    ///
+    /// Credentials and the socket configuration belong to one endpoint: moving to another one
+    /// forgets them, so nothing issued by the old server is sent to the new one. Sign in again and
+    /// call `set_socket_config` for subscriptions there.
     pub fn set_uri(&mut self, uri: impl Into<String>) {
-        self.server_uri = uri.into();
+        let uri = uri.into();
+        if uri != self.server_uri {
+            self.clear_auth_data();
+            self.socket_config = None;
+            self.server_uri = uri;
+        }
+    }
+
+    /// Set the WebSocket configuration for subscriptions at the current endpoint
+    pub fn set_socket_config(&mut self, config: SocketConfig) {
+        self.socket_config = Some(config);
+    }
+
+    /// Set headers to send with every request. The SDK's own headers win over them.
+    ///
+    /// # Errors
+    ///
+    /// A name or value that is not valid in an HTTP header.
+    pub fn set_default_headers(&mut self, headers: &HashMap<String, String>) -> Result<()> {
+        self.default_headers = parse_headers(headers)?;
+        Ok(())
+    }
+
+    /// Molecules that were sent and whose outcome is unknown
+    pub(crate) fn sent(&self) -> &SentMolecules {
+        &self.sent
+    }
+
+    /// Continue the record of sent molecules of `other`
+    pub(crate) fn share_sent(&mut self, other: &GraphQLClient) {
+        self.sent = other.sent.clone();
     }
 
     /// Get current server URI
@@ -512,32 +650,16 @@ impl GraphQLClient {
         true
     }
 
-    /// POST a GraphQL payload, wrapping it in the ML-KEM `CipherHash` envelope when
-    /// encryption is enabled and the operation is not on the bypass list.
+    /// The envelope of a payload: the body to post and the wallet that opens the reply.
     ///
     /// Fails closed: if encryption is requested but no ML-KEM transport key is
     /// available, the request is refused rather than silently sent in plaintext.
-    async fn send(&self, payload: Value) -> Result<GraphQLResponse> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "Content-Type",
-            "application/json"
-                .parse()
-                .map_err(|_| KnishIOError::custom("Invalid Content-Type header"))?,
-        );
-
-        if let Some(token) = &self.auth_token {
-            headers.insert(
-                "X-Auth-Token",
-                token
-                    .parse()
-                    .map_err(|_| KnishIOError::custom("Invalid auth token header"))?,
-            );
-        }
-
-        let encrypt_this = self.encrypt && self.should_encrypt(&payload);
-
-        let (body, wallet) = if encrypt_this {
+    async fn wrap(
+        &self,
+        payload: Value,
+        encrypt: bool,
+    ) -> Result<(Value, Option<&crate::wallet::Wallet>)> {
+        Ok(if encrypt {
             if let Some(refusal) = &self.key_refusal {
                 return Err(KnishIOError::custom(refusal.clone()));
             }
@@ -563,32 +685,78 @@ impl GraphQLClient {
             )
         } else {
             (payload, None)
-        };
+        })
+    }
 
-        let response = self
-            .http_client
-            .post(&self.server_uri)
-            .headers(headers)
-            .json(&body)
-            .send()
+    /// POST a GraphQL payload once and read the reply, without judging its GraphQL errors.
+    async fn send(
+        &self,
+        payload: Value,
+        route: Route<'_>,
+    ) -> std::result::Result<GraphQLResponse, SendError> {
+        let mut headers = route.headers;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(token) = route.token {
+            let token = token.parse::<HeaderValue>().map_err(|_| {
+                SendError::NotSent(KnishIOError::custom("Invalid auth token header"))
+            })?;
+            headers.insert("X-Auth-Token", token);
+        } else {
+            headers.remove("X-Auth-Token");
+        }
+
+        let (body, wallet) = self
+            .wrap(payload, route.encrypt)
             .await
-            .map_err(KnishIOError::from_network_error)?;
+            .map_err(SendError::NotSent)?;
 
-        if !response.status().is_success() {
-            return Err(KnishIOError::custom(format!(
-                "HTTP error: {}",
-                response.status()
-            )));
+        let mut request = self
+            .http_client
+            .post(route.uri)
+            .headers(headers)
+            .json(&body);
+        if let Some(timeout) = route.timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await.map_err(|e| {
+            let sent = !e.is_connect() && !e.is_builder();
+            let error = KnishIOError::from_network_error(e);
+            if sent {
+                SendError::Uncertain(error)
+            } else {
+                SendError::NotSent(error)
+            }
+        })?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && route.token.is_some() {
+            self.end_session();
+        }
+        if !status.is_success() {
+            let error = KnishIOError::custom(format!("HTTP error: {status}"));
+            return Err(match status.as_u16() {
+                400 | 401 | 403 | 404 | 413 | 429 => SendError::Refused(error),
+                _ => SendError::Uncertain(error),
+            });
         }
 
         let text = response
             .text()
             .await
-            .map_err(KnishIOError::from_network_error)?;
+            .map_err(|e| SendError::Uncertain(KnishIOError::from_network_error(e)))?;
+        Self::read_reply(&text, wallet)
+            .await
+            .map_err(SendError::Uncertain)
+    }
 
-        let graphql_response: GraphQLResponse = match wallet {
+    /// Parse a reply body, opening its CipherHash envelope with `wallet` when the request had one.
+    async fn read_reply(
+        text: &str,
+        wallet: Option<&crate::wallet::Wallet>,
+    ) -> Result<GraphQLResponse> {
+        Ok(match wallet {
             Some(wallet) => {
-                let parsed: Value = serde_json::from_str(&text)
+                let parsed: Value = serde_json::from_str(text)
                     .map_err(|e| KnishIOError::custom(format!("Invalid response JSON: {e}")))?;
                 match parsed
                     .get("data")
@@ -635,104 +803,347 @@ impl GraphQLClient {
                     }
                 }
             }
-            None => serde_json::from_str(&text)
+            None => serde_json::from_str(text)
                 .map_err(|e| KnishIOError::custom(format!("Invalid response JSON: {e}")))?,
-        };
-
-        self.format_response(graphql_response)
+        })
     }
 
     /// Execute a GraphQL query
+    ///
+    /// A document that proposes a signed molecule follows the rules of [`GraphQLClient::mutate`].
     pub async fn query(&self, request: GraphQLRequest) -> Result<GraphQLResponse> {
-        self.send(json!({
-            "query": request.query,
-            "variables": request.variables,
-            "operationName": request.operation_name
-        }))
-        .await
+        let document = request.query.clone();
+        self.execute(document, request).await
     }
 
-    /// Execute a GraphQL mutation
+    /// Execute a GraphQL mutation. It is sent once and never retried.
+    ///
+    /// # Errors
+    ///
+    /// For a signed molecule, `KnishIOError::UnknownOutcome` when it may have been recorded but no
+    /// usable decision came back. Every other error means that the ledger did not process it.
+    ///
+    /// The raw reply about a rejected molecule carries no receipt; `Mutation::execute` and the
+    /// operations of `KnishIOClient` add it (`Response::recovery_handle`).
     pub async fn mutate(&self, request: GraphQLRequest) -> Result<GraphQLResponse> {
-        self.send(json!({
-            "query": request.mutation,
+        let document = request.mutation.clone();
+        self.execute(document, request).await
+    }
+
+    /// Post one document of either kind.
+    async fn execute(
+        &self,
+        document: Option<String>,
+        request: GraphQLRequest,
+    ) -> Result<GraphQLResponse> {
+        let (operation, field) = parse_operation(document.as_deref().unwrap_or_default());
+        let payload = json!({
+            "query": document,
             "variables": request.variables,
             "operationName": request.operation_name
-        }))
-        .await
+        });
+        let mut route = self.route(&payload);
+        route.headers.extend(parse_headers(&request.headers)?);
+        route.timeout = request.timeout;
+
+        if operation == "mutation" && field == "ProposeMolecule" {
+            let molecule = &payload["variables"]["molecule"];
+            if let Some(handle) = RecoveryHandle::issue(&self.server_uri, molecule) {
+                return self.propose(payload, route, handle).await;
+            }
+        }
+        self.format_response(self.send(payload, route).await?)
+    }
+
+    /// The current session's route for `payload`
+    fn route(&self, payload: &Value) -> Route<'_> {
+        Route {
+            uri: &self.server_uri,
+            token: self.auth_token.as_deref(),
+            encrypt: self.encrypt && self.should_encrypt(payload),
+            timeout: None,
+            headers: self.default_headers.clone(),
+        }
+    }
+
+    /// Send a signed molecule once and judge the reply. Its signing position stays reserved.
+    async fn propose(
+        &self,
+        mut payload: Value,
+        route: Route<'_>,
+        handle: RecoveryHandle,
+    ) -> Result<GraphQLResponse> {
+        let dispatch = self.sent.reserve(handle)?;
+        payload["extensions"] = json!({ "knishioRecovery": dispatch.handle().digest() });
+
+        let response = match self.send(payload, route).await {
+            Ok(response) => response,
+            Err(SendError::NotSent(e)) => return Err(dispatch.not_sent(e)),
+            Err(SendError::Refused(e)) => return Err(dispatch.refused(e.to_string())),
+            Err(SendError::Uncertain(e)) => return Err(dispatch.unknown(e.to_string())),
+        };
+
+        let molecular_hash = dispatch.handle().molecular_hash.as_str();
+        let result = response
+            .data
+            .as_ref()
+            .map_or(&Value::Null, |data| &data["ProposeMolecule"]);
+        let doubt = if !result.is_object() {
+            match self.format_response(response) {
+                Err(e) => e.to_string(),
+                Ok(_) => "the reply has no ProposeMolecule result".to_string(),
+            }
+        } else {
+            match MoleculeOutcome::from_reply(result, molecular_hash) {
+                Some(outcome) if outcome.status == LedgerStatus::Pending => {
+                    "the molecule is pending".to_string()
+                }
+                Some(MoleculeOutcome {
+                    status: LedgerStatus::Rejected,
+                    reason: Some(reason),
+                }) if reason.starts_with(DUPLICATE_REASON) => reason,
+                Some(outcome) => {
+                    dispatch.decided(&outcome);
+                    return Ok(response);
+                }
+                None => "the reply does not state the outcome of this molecule".to_string(),
+            }
+        };
+        Err(dispatch.unknown(doubt))
+    }
+
+    /// Send the identical signed molecule of `handle` once more, with the same recovery digest. A
+    /// login is sent without this client's token.
+    ///
+    /// # Errors
+    ///
+    /// As [`GraphQLClient::mutate`], and a configuration error when this client is connected to
+    /// another endpoint than the one the molecule was sent to.
+    pub async fn resubmit(&self, handle: &RecoveryHandle) -> Result<GraphQLResponse> {
+        self.sent.resend(handle)?;
+        if handle.uri != self.server_uri {
+            return Err(KnishIOError::ConfigurationError(format!(
+                "The molecule was sent to {}: connect to it before resubmitting",
+                handle.uri
+            )));
+        }
+        let payload = json!({
+            "query": crate::mutation::propose_molecule::PROPOSE_MOLECULE,
+            "variables": { "molecule": handle.molecule },
+            "operationName": null
+        });
+        let mut route = self.route(&payload);
+        if handle.is_login() {
+            route.token = None;
+        }
+        self.propose(payload, route, handle.clone()).await
+    }
+
+    /// Ask the validator what became of the molecule of `handle`.
+    ///
+    /// The recovery secret answers first, with or without a session; it is sent only inside the
+    /// CipherHash envelope, over https or to this machine. Otherwise an existing session asks for
+    /// the status. Nothing is signed, submitted or signed in to. The signing position is
+    /// reserved afterwards, also for a handle from storage.
+    pub async fn resolve_outcome(&self, handle: &RecoveryHandle) -> MoleculeOutcome {
+        let outcome = self.ask_outcome(handle).await;
+        if outcome.is_decided() {
+            self.sent.decide(handle, &outcome);
+        } else {
+            self.sent.restore(handle, "the validator has not decided");
+        }
+        outcome
+    }
+
+    async fn ask_outcome(&self, handle: &RecoveryHandle) -> MoleculeOutcome {
+        let hash = handle.molecular_hash.as_str();
+        let connected = handle.uri == self.server_uri;
+        let recover = || {
+            json!({
+                "query": RECOVER_QUERY,
+                "variables": { "molecularHash": hash, "recoverySecret": handle.recovery_secret },
+            })
+        };
+
+        let mut asked = false;
+        if connected && self.encrypt && self.wallet.is_some() && self.pubkey.is_some() {
+            let payload = recover();
+            let route = self.route(&payload);
+            if let Ok(reply) = self.send(payload, route).await {
+                if let Some(outcome) = Self::outcome_in(&reply, "RecoverMolecule", hash) {
+                    return outcome;
+                }
+                asked = reply.errors.is_none_or(|errors| errors.is_empty());
+            }
+        }
+        // Without a token, so a session that ended does not get in the way
+        let protected = is_protected(&handle.uri);
+        if !asked && protected {
+            let route = Route {
+                uri: &handle.uri,
+                token: None,
+                encrypt: false,
+                timeout: None,
+                headers: if connected {
+                    self.default_headers.clone()
+                } else {
+                    HeaderMap::new()
+                },
+            };
+            if let Ok(reply) = self.send(recover(), route).await {
+                if let Some(outcome) = Self::outcome_in(&reply, "RecoverMolecule", hash) {
+                    return outcome;
+                }
+            }
+        }
+
+        if connected && self.auth_token.is_some() {
+            let payload = json!({ "query": STATUS_QUERY, "variables": { "hash": hash } });
+            let route = self.route(&payload);
+            if let Ok(reply) = self.send(payload, route).await {
+                if let Some(outcome) = Self::outcome_in(&reply, "moleculeStatus", hash) {
+                    return outcome;
+                }
+            }
+        }
+        MoleculeOutcome::unknown(if asked || protected {
+            "The validator gave no answer about this molecule"
+        } else {
+            "The recovery secret is not sent over an unprotected connection"
+        })
+    }
+
+    fn outcome_in(reply: &GraphQLResponse, field: &str, hash: &str) -> Option<MoleculeOutcome> {
+        MoleculeOutcome::from_reply(reply.data.as_ref()?.get(field)?, hash)
+    }
+
+    /// The registry key of this session's socket, when a socket is configured
+    fn socket_key(&self) -> Option<(String, String)> {
+        let config = self
+            .socket_config
+            .as_ref()
+            .filter(|config| !config.socket_uri.is_empty())?;
+        let identity = self.wallet.as_ref().and_then(|w| w.bundle.clone());
+        Some((config.socket_uri.clone(), identity.unwrap_or_default()))
+    }
+
+    /// This session's socket, not necessarily open. Refused while encryption is on, unless
+    /// plaintext subscriptions are allowed.
+    fn socket(&self) -> Result<WebSocketManager> {
+        if self.encrypt && !self.allow_plaintext_subscriptions {
+            return Err(KnishIOError::custom(PLAINTEXT_SUBSCRIPTION));
+        }
+        let (Some(key), Some(config)) = (self.socket_key(), self.socket_config.as_ref()) else {
+            return Err(KnishIOError::custom(
+                "Socket not configured for subscriptions",
+            ));
+        };
+
+        let defaults = WebSocketReconnectConfig::default();
+        let reconnect = WebSocketReconnectConfig {
+            max_attempts: config
+                .max_reconnect_attempts
+                .unwrap_or(defaults.max_attempts),
+            initial_delay: config.reconnect_delay.unwrap_or(defaults.initial_delay),
+            connection_timeout: config
+                .connect_timeout
+                .unwrap_or(defaults.connection_timeout),
+            keep_alive_interval: config
+                .keep_alive_interval
+                .unwrap_or(defaults.keep_alive_interval),
+            ..defaults
+        };
+        let mut sockets = lock(&self.sockets);
+        let socket = sockets.entry(key).or_insert_with(|| {
+            WebSocketManager::with_http(
+                self.http_client.clone(),
+                self.default_headers.clone(),
+                config.socket_uri.clone(),
+                None,
+                config.app_key.clone(),
+                reconnect,
+                true,
+            )
+        });
+        socket.set_auth_token(self.auth_token.clone());
+        Ok(socket.clone())
+    }
+
+    fn all_sockets(&self) -> Vec<WebSocketManager> {
+        lock(&self.sockets).values().cloned().collect()
+    }
+
+    /// Open the subscription socket and wait for the validator's acknowledgement
+    pub async fn connect_socket(&self) -> Result<()> {
+        self.socket()?.start().await
+    }
+
+    /// End every subscription and close the sockets. They stay closed until the next subscription.
+    pub async fn disconnect_socket(&self) {
+        for socket in self.all_sockets() {
+            socket.disconnect().await;
+        }
+    }
+
+    /// Whether a subscription socket is open and acknowledged
+    pub fn is_socket_connected(&self) -> bool {
+        self.all_sockets()
+            .iter()
+            .any(|socket| socket.state() == ConnectionState::Connected)
+    }
+
+    /// The ids of the active subscriptions
+    pub fn subscription_ids(&self) -> Vec<String> {
+        self.all_sockets()
+            .iter()
+            .flat_map(WebSocketManager::subscription_ids)
+            .collect()
+    }
+
+    /// End the subscription with this id
+    pub fn unsubscribe(&self, id: &str) {
+        self.all_sockets().iter().any(|socket| socket.remove(id));
+    }
+
+    /// End every subscription; the socket stays open
+    pub fn unsubscribe_all(&self) {
+        for socket in self.all_sockets() {
+            socket.remove_all();
+        }
     }
 
     /// Subscribe to GraphQL subscription (WebSocket-based)
     ///
+    /// All subscriptions of a client and its clones share one socket, which opens on first use.
+    /// Returns once the validator acknowledged the connection and the request left. The
+    /// subscription runs until the handle's `unsubscribe`, `unsubscribe_all`, or until the client
+    /// and the handle are dropped; one that fails ends with a response that carries `errors`.
+    ///
     /// Subscriptions travel as plaintext WebSocket messages, so they are refused while
     /// encryption is on unless `allow_plaintext_subscriptions` is set.
-    pub async fn subscribe<F>(&mut self, request: GraphQLRequest, mut callback: F) -> Result<()>
+    pub async fn subscribe<F>(
+        &self,
+        request: GraphQLRequest,
+        callback: F,
+    ) -> Result<SubscriptionHandle>
     where
         F: FnMut(GraphQLResponse) + Send + 'static,
     {
-        if self.encrypt && !self.allow_plaintext_subscriptions {
-            return Err(KnishIOError::custom(PLAINTEXT_SUBSCRIPTION));
-        }
-
-        let socket_config = self
-            .socket_config
-            .as_ref()
-            .ok_or_else(|| KnishIOError::custom("Socket not configured for subscriptions"))?;
-
-        let ws_url = &socket_config.socket_uri;
-        let (ws_stream, _) = connect_async(ws_url)
+        let socket = self.socket()?;
+        let document = request
+            .query
+            .or(request.mutation)
+            .ok_or_else(|| KnishIOError::custom("The subscription request has no document"))?;
+        let callback = Mutex::new(callback);
+        socket
+            .subscribe_with(
+                document,
+                request.variables,
+                request.operation_name,
+                move |response| (*lock(&callback))(response),
+            )
             .await
-            .map_err(|e| KnishIOError::custom(format!("WebSocket connection failed: {}", e)))?;
-
-        let (mut ws_sender, mut ws_receiver) = ws_stream.split();
-
-        // Send connection init
-        let init_message = json!({
-            "type": "connection_init",
-            "payload": {
-                "authToken": self.auth_token
-            }
-        });
-
-        ws_sender
-            .send(Message::Text(init_message.to_string().into()))
-            .await
-            .map_err(|e| KnishIOError::custom(format!("Failed to send init: {}", e)))?;
-
-        // Send subscription
-        let sub_message = json!({
-            "type": "start",
-            "payload": {
-                "query": request.query.or(request.mutation),
-                "variables": request.variables
-            }
-        });
-
-        ws_sender
-            .send(Message::Text(sub_message.to_string().into()))
-            .await
-            .map_err(|e| KnishIOError::custom(format!("Failed to send subscription: {}", e)))?;
-
-        // Handle incoming messages
-        tokio::spawn(async move {
-            while let Some(message) = ws_receiver.next().await {
-                match message {
-                    Ok(Message::Text(text)) => {
-                        if let Ok(response) = serde_json::from_str::<GraphQLResponse>(&text) {
-                            callback(response);
-                        }
-                    }
-                    Ok(Message::Close(_)) => break,
-                    Err(_) => break,
-                    _ => {}
-                }
-            }
-        });
-
-        Ok(())
     }
-
-    // Old methods removed - replaced with proper async subscription management
 
     /// Format response (equivalent to formatResponse in JS)
     fn format_response(&self, response: GraphQLResponse) -> Result<GraphQLResponse> {
@@ -812,7 +1223,7 @@ impl GraphQLClient {
     /// Get connection statistics
     pub async fn get_stats(&self) -> GraphQLConnectionStats {
         GraphQLConnectionStats {
-            active_subscriptions: self.subscriptions.read().await.len(),
+            active_subscriptions: self.subscription_ids().len(),
             server_uri: self.server_uri.clone(),
             is_authenticated: self.auth_token.is_some(),
             encryption_enabled: self.encrypt,
@@ -834,12 +1245,6 @@ impl GraphQLClient {
             Ok(_) => Ok(true),
             Err(_) => Ok(false),
         }
-    }
-
-    /// Unsubscribe from all active subscriptions (synchronous version)
-    pub fn unsubscribe_all(&self) {
-        // This is a simplified version for now - just a compatibility stub
-        // Real implementations would use unsubscribe_all_async()
     }
 }
 
@@ -1083,7 +1488,7 @@ mod cipher_hash_transport_tests {
             "the opt-in must pass the guard, got: {err}"
         );
 
-        let mut plain = client();
+        let plain = client();
         let err = refused(
             plain.subscribe(request(), |_| {}).await,
             "no socket is configured",

@@ -74,15 +74,7 @@ impl MutationCreateMeta {
                 policy_str.as_deref(),
             )?;
 
-            // Sign with empty params (matches JS: this.$__molecule.sign({}))
-            molecule.sign(
-                None,  // empty bundle for sign({})
-                false, // anonymous = false
-                true,  // compressed = true
-            )?;
-
-            // Check molecule (matches JS: this.$__molecule.check())
-            molecule.check(None)?;
+            molecule.sign_checked(None, false)?;
         }
 
         Ok(())
